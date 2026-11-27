@@ -88,3 +88,158 @@
     @apply bg-background text-foreground;
   }
 }
+
+/* Midnight watercolor washes give emitted light a consistent dark setting. */
+.voice-experience {
+  height: 100vh;
+  height: 100dvh;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  --background: 195 35% 7%;
+  --foreground: 160 22% 92%;
+  --card: 195 28% 10%;
+  --card-foreground: 160 22% 92%;
+  --secondary: 190 20% 16%;
+  --secondary-foreground: 160 22% 92%;
+  --muted: 190 18% 16%;
+  --muted-foreground: 165 12% 69%;
+  --primary: 160 48% 77%;
+  --primary-foreground: 195 35% 9%;
+  --border: 185 20% 22%;
+  --input: 185 20% 22%;
+  color: hsl(var(--foreground));
+}
+
+.live-transcript {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(185 216 207 / 0.35) transparent;
+}
+
+.live-transcript:focus-visible {
+  outline: 1px solid rgb(185 216 207 / 0.5);
+  outline-offset: -1px;
+  border-radius: 0.5rem;
+}
+
+.organic-background {
+  --organic-base: #080e15;
+  --organic-sage: 15 43 36;
+  --organic-blue: 19 30 53;
+  --organic-sand: 49 29 35;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--organic-base);
+}
+
+.organic-background__wash {
+  position: absolute;
+  inset: -12%;
+  background:
+    radial-gradient(
+      ellipse at 12% 28%,
+      rgb(var(--organic-sage) / 0.7),
+      transparent 48%
+    ),
+    radial-gradient(
+      ellipse at 92% 48%,
+      rgb(var(--organic-blue) / 0.6),
+      transparent 49%
+    ),
+    radial-gradient(
+      ellipse at 48% 108%,
+      rgb(var(--organic-sand) / 0.8),
+      transparent 55%
+    );
+  animation: organic-wash-drift 38s ease-in-out infinite alternate;
+}
+
+.organic-background__ribbon {
+  position: absolute;
+  left: -20%;
+  bottom: -48%;
+  width: 140%;
+  height: 100%;
+  border-radius: 43% 57% 36% 64% / 58% 41% 59% 42%;
+  background: linear-gradient(
+    130deg,
+    rgb(var(--organic-sage) / 0.35),
+    rgb(var(--organic-blue) / 0.08) 60%,
+    rgb(var(--organic-sand) / 0.35)
+  );
+  filter: blur(36px);
+  animation: organic-ribbon-drift 49s ease-in-out infinite alternate;
+}
+
+.organic-background::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath fill='%23000' filter='url(%23grain)' d='M0 0h180v180H0z'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+.dark .organic-background {
+  --organic-base: #080e15;
+  --organic-sage: 15 43 36;
+  --organic-blue: 19 30 53;
+  --organic-sand: 49 29 35;
+}
+
+@keyframes organic-wash-drift {
+  from {
+    transform: translate(-1%, -1%) rotate(-3deg) scale(1.03);
+  }
+  to {
+    transform: translate(2%, 2%) rotate(3deg) scale(1.08);
+  }
+}
+
+@keyframes organic-ribbon-drift {
+  from {
+    transform: translate(-2%, 0) rotate(-7deg);
+  }
+  to {
+    transform: translate(3%, -5%) rotate(5deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .organic-background__wash,
+  .organic-background__ribbon {
+    animation: none;
+  }
+}
+
+/* Colored light spills naturally onto the overall dark organic backdrop. */
+.voice-orb {
+  isolation: isolate;
+}
+
+.voice-orb__aura {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0.75;
+  background:
+    radial-gradient(
+      ellipse at 39% 42%,
+      rgb(var(--orb-glow) / 0.95),
+      transparent 34%
+    ),
+    radial-gradient(
+      ellipse at 60% 45%,
+      rgb(var(--orb-glow) / 1),
+      transparent 35%
+    ),
+    radial-gradient(
+      ellipse at 50% 60%,
+      rgb(var(--orb-glow) / 0.85),
+      transparent 34%
+    );
+  filter: blur(16px);
+  mix-blend-mode: screen;
+}

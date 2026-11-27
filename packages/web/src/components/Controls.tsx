@@ -133,7 +133,11 @@ export function Controls({ onConfig }: ControlsProps) {
   };
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 p-4 bg-background flex justify-center gap-4 z-10">
+    <div
+      className="relative shrink-0 pt-4 bg-transparent flex items-center justify-center gap-4 z-10"
+      role="group"
+      aria-label="Voice controls"
+    >
       <div className="flex flex-1">
         {isConnected ? (
           <div className="flex items-center">
@@ -149,6 +153,7 @@ export function Controls({ onConfig }: ControlsProps) {
         variant={isStreaming ? "destructive" : "default"}
         onClick={isStreaming ? stopStreaming : startStreaming}
         disabled={!isConnected}
+        aria-label={isStreaming ? "Stop conversation" : "Start conversation"}
         onMouseDown={(e) => {
           e.preventDefault();
           console.log("MouseDown");

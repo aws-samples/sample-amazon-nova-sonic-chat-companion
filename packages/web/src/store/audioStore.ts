@@ -12,6 +12,8 @@ interface AudioState {
   audioProcessor: AudioProcessor | null;
   sessionInitialized: boolean;
   analyser: AnalyserNode | null;
+  microphoneAnalyser: AnalyserNode | null;
+  assistantAnalyser: AnalyserNode | null;
   sourceNode: MediaStreamAudioSourceNode | null;
   loopbackGainNode: GainNode | null;
   recordingDestination: MediaStreamAudioDestinationNode | null;
@@ -39,6 +41,8 @@ export const useAudioStore = create<AudioState>((set, get) => ({
   audioPlayer: null,
   audioProcessor: null,
   analyser: null,
+  microphoneAnalyser: null,
+  assistantAnalyser: null,
   sessionInitialized: false,
   sourceNode: null,
   loopbackGainNode: null,
@@ -92,12 +96,18 @@ export const useAudioStore = create<AudioState>((set, get) => ({
       analyser.fftSize = 512;
 
       sourceNode.connect(analyser);
+      const microphoneAnalyser = audioContext.createAnalyser();
+      microphoneAnalyser.fftSize = 512;
+      sourceNode.connect(microphoneAnalyser);
+      const assistantAnalyser = audioContext.createAnalyser();
+      assistantAnalyser.fftSize = 512;
 
       const audioPlayer = new AudioPlayer();
       await audioPlayer.start(audioContext);
       audioPlayer.node?.connect(analyser);
       audioPlayer.node?.connect(duckingGainNode);
       duckingGainNode.connect(audioContext.destination);
+      duckingGainNode.connect(assistantAnalyser);
 
       // Connect to destination with specific options to prefer loudspeaker
       // // @ts-ignore - TypeScript might not recognize this property
@@ -173,6 +183,8 @@ export const useAudioStore = create<AudioState>((set, get) => ({
         audioPlayer,
         duckingGainNode,
         analyser,
+        microphoneAnalyser,
+        assistantAnalyser,
         audioStream,
         sourceNode,
         recordingDestination,
@@ -201,6 +213,9 @@ export const useAudioStore = create<AudioState>((set, get) => ({
       loopbackGainNode,
       duckingGainNode,
       recordingDestination,
+      analyser,
+      microphoneAnalyser,
+      assistantAnalyser,
     } = get();
 
     recordingDestination?.stream.getTracks().forEach((track) => track.stop());
@@ -209,6 +224,9 @@ export const useAudioStore = create<AudioState>((set, get) => ({
     audioProcessor?.disconnect();
     loopbackGainNode?.disconnect();
     duckingGainNode?.disconnect();
+    analyser?.disconnect();
+    microphoneAnalyser?.disconnect();
+    assistantAnalyser?.disconnect();
     await audioPlayer?.stop();
     audioContext?.close();
     set({
@@ -220,6 +238,9 @@ export const useAudioStore = create<AudioState>((set, get) => ({
       duckingGainNode: null,
       loopbackGainNode: null,
       recordingDestination: null,
+      analyser: null,
+      microphoneAnalyser: null,
+      assistantAnalyser: null,
     });
   },
 
