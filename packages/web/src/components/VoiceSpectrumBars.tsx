@@ -47,7 +47,7 @@ const VoiceSpectrumBars = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animationRef = useRef<number | null>(null);
   // Audio data
-  const dataArrayRef = useRef<Uint8Array | null>(null);
+  const dataArrayRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const bufferLengthRef = useRef<number>(0);
   // Animation time tracking for ripple effect
   const timeRef = useRef<number>(0);
