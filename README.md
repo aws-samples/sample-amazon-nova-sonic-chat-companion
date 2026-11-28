@@ -1,16 +1,26 @@
 # Amazon Nova Sonic Chat: A Real-Time Voice Chat Application with Amazon Bedrock Integration
 
-Amazon Nova Sonic Chat is a modern web-based voice chat application that enables real-time audio conversations with an AI assistant powered by Amazon Nova Sonic via Amazon Bedrock. The application features bidirectional streaming, audio visualization, and a responsive user interface with support for both light and dark themes.
+Amazon Nova Sonic Chat is a voice chat application that enables real-time audio conversations with an AI assistant powered by Amazon Nova 2.5 Sonic via Amazon Bedrock. It comes as a web app (installable as a PWA) and as a native SwiftUI app for macOS and iOS, both talking to the same backend over bidirectional streaming.
+
+<p>
+<img src="images/web-idle.jpg" width=220 alt="Idle voice orb"/>
+<img src="images/web-speaking.jpg" width=220 alt="Assistant speaking, with live transcript"/>
+<img src="images/ios-conversation.jpg" width=220 alt="Native iOS app"/>
+</p>
 
 The application combines WebSocket-based real-time communication, Web Audio API for audio processing, and AWS infrastructure for scalable deployment. Key features include:
 
-- Real-time voice interaction with AI using Amazon Bedrock
-- Audio visualization with spectrum analyzer
+- Real-time voice interaction with Amazon Nova 2.5 Sonic on Amazon Bedrock
+- An audio-reactive particle orb that glows teal while you speak and magenta while the assistant speaks
+- Live transcript of both sides of the conversation
+- Long conversations: the server renews the Nova Sonic stream before its 8-minute limit and replays the conversation into the new stream, without interrupting you
 - Configurable audio settings including echo suppression and noise reduction
 - Progressive Web App (PWA) support for offline functionality
 - Secure authentication using Amazon Cognito
-- Responsive UI with swipe gestures and theme customization
+- Responsive UI with swipe gestures
 - Chat history management and system prompt configuration
+- Tool use (time and date, weather and forecasts, latest news, calculator, web search and article fetching) and MCP tools
+- A native SwiftUI client for macOS and iOS (see [Native app](#native-app-macos-and-ios))
 
 ## Repository Structure
 
@@ -27,7 +37,9 @@ The application combines WebSocket-based real-time communication, Web Audio API 
 │   └── web/                 # Frontend React application
 │       ├── src/             # React components and application logic
 │       ├── public/          # Static assets and worklet files
+│       ├── test/            # Unit tests (node --test)
 │       └── docs/            # Documentation files
+├── SonicChat/               # Native SwiftUI client (macOS and iOS)
 ├── pnpm-workspace.yaml      # PNPM workspace configuration
 └── turbo.json              # Turbo monorepo configuration
 ```
@@ -91,25 +103,41 @@ On the first access you will be asked to set a new password.
 
 ### Using the application
 
-The application has a minimalistic interface
+The application has a minimalistic interface built around a voice orb.
 
-<img src="images/Screen Shot 2025-06-20 at 14.32.39.png" width=300 alt="interface" />
+<img src="images/web-idle.jpg" width=300 alt="interface" />
 
 The flash icon at the bottom left indicates that you have connectivity to the backend. When stroke out, it indicates connectivity is missing.
 
 The configuration button allows you to set different properties of the application, like the system prompt (you can choose among 3 predefined ones or write your own), the voice to use, and other settings.
 
-Select the mic button to talk with the chatbot. The live transcription of your speech and the bot speech appears on screen.
+Tap the orb to talk with the assistant. While a conversation is active the orb lights up: amber when nobody is speaking, teal while you speak, and magenta while the assistant speaks. The live transcription of your speech and the assistant's speech appears on screen.
 
-<img src="images/speaking.png" width=300 alt="speaking"/>
+<img src="images/web-speaking.jpg" width=300 alt="speaking"/>
 
-Press the button again to stop capturing the audio. You can press it again to continue the conversation.
+Tap the orb again to stop capturing audio. You can tap it again to continue the conversation.
 
 The conversation history can be accessed by swiping to the left on the mobile screen or by clicking on the message bubble on the right of the screen on desktop.
 
-<img src="images/history.png" width=300 alt="history"/>
+<img src="images/web-history.png" width=300 alt="history"/>
 
 Here you can replay the audio of the conversation and download the recording. Use New to start a new conversation.
+
+## Native app (macOS and iOS)
+
+`SonicChat/` contains a native SwiftUI version of the interface for macOS 14+ and iOS 17+. It uses the same backend and protocol as the web app, with no third-party dependencies:
+
+- the particle orb rendered with Metal, ported from the web WebGL renderer
+- the full conversation on the main screen, a welcome message for new conversations, and a **New conversation** button
+- audio through AVAudioEngine with Apple voice processing (echo cancellation, noise suppression and gain control), which recovers when the audio route changes (headphones, Bluetooth, calls)
+- sign-in for deployed backends: the app shows the site's Cognito login and reuses the load balancer session for its connection
+
+<p>
+<img src="images/ios-welcome.jpg" width=220 alt="Native app welcome screen"/>
+<img src="images/ios-conversation.jpg" width=220 alt="Native app conversation"/>
+</p>
+
+See [SonicChat/README.md](SonicChat/README.md) to build and run it on a Mac or an iPhone.
 
 ## Local development
 
@@ -125,6 +153,8 @@ pnpm dev
 - Backend API: http://localhost:3000
 
 The backend provides a `/stats` endpoint which can be used to monitor the correct reception of the audio messages. It returns an array of 60 values, each one representing the number of audioInput messages per second received in the last minute.
+
+Run the web unit tests with `node --test packages/web/test/`.
 
 The frontend is a PWA deployable app. On touch screens, you can swipe right to show the current chat history.
 
@@ -340,7 +370,7 @@ NOTE: `BUILDX_NO_DEFAULT_ATTESTATIONS=1` is required on Mac OS with the latest D
 
 # NOTES on iOS
 
-- When selecting Echo Suppression/Cancellation the main speaker is selected and volume is usually high - do not hold the phone at the ear. The mic is also applying a lot of gain to the voice (as it can be seen from the bars).
+- When selecting Echo Suppression/Cancellation the main speaker is selected and volume is usually high - do not hold the phone at the ear. The mic is also applying a lot of gain to the voice (as it can be seen from the orb).
 - When deselecting Echo Suppression the earpiece speaker is selected. One has to hold the phone near the ear to hear something. Use headphones with this setup
 
 This software and documentation has been written with the help of Cline (Claude 3.7) and Amazon Q Chat.
