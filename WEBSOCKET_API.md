@@ -287,6 +287,22 @@ socket.on("streamComplete", () => {
 });
 ```
 
+#### Server Event: `streamRenewed`
+
+Signals that the server replaced the underlying Nova Sonic stream to stay under its 8-minute connection limit. The conversation continues without any client action; the event is informational.
+
+**Direction:** Server → Client
+
+**Payload:**
+
+```typescript
+{
+  reason: "turn boundary" | "time limit";
+  previousStreamAgeMs: number;
+  historyMessages: number; // Messages replayed into the new stream
+}
+```
+
 ### 5. Stopping a Session
 
 #### Client Event: `stopAudio`
@@ -377,6 +393,12 @@ The server automatically manages session lifecycle:
 2. **Recording Cleanup** (every 60 minutes)
    - Audio recordings older than 24 hours are automatically deleted
    - Prevents disk space exhaustion
+
+3. **Stream Renewal**
+   - Nova Sonic closes a bidirectional stream after 8 minutes
+   - After 6 minutes, the server opens a new stream at the next turn boundary (assistant finished, no tool running, user silent) and replays the system prompt, voice, and conversation so far as history
+   - At 7.5 minutes the stream is renewed regardless of conversation state
+   - Thresholds are defined in `SessionRenewalConfiguration` in `packages/api/src/consts.ts`
 
 ### Session Monitoring
 

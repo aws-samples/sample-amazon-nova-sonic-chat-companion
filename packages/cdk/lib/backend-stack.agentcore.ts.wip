@@ -1,0 +1,494 @@
+import * as cdk from "aws-cdk-lib";
+import { Construct } from "constructs";
+
+import { Platform } from "aws-cdk-lib/aws-ecr-assets";
+import * as cognito from "aws-cdk-lib/aws-cognito";
+import * as route53 from "aws-cdk-lib/aws-route53";
+import * as ecrAssets from "aws-cdk-lib/aws-ecr-assets";
+import * as ssm from "aws-cdk-lib/aws-ssm";
+import * as path from "path";
+import * as agentcore from "@aws-cdk/aws-bedrock-agentcore-alpha";
+import * as s3 from "aws-cdk-lib/aws-s3";
+import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
+import * as origins from "aws-cdk-lib/aws-cloudfront-origins";
+import * as s3deploy from "aws-cdk-lib/aws-s3-deployment";
+import * as iam from "aws-cdk-lib/aws-iam";
+
+import { Role, ServicePrincipal, PolicyStatement } from "aws-cdk-lib/aws-iam";
+import * as dotenv from "dotenv";
+import { readFileSync } from "fs";
+import { NagSuppressions } from "cdk-nag";
+
+export interface StackProps extends cdk.StackProps {
+  domainName: string;
+  apiName: string;
+  accessLogging?: boolean;
+}
+
+export class SonicBackendStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props: StackProps) {
+    super(scope, id, props);
+    const fqdn = `${props.apiName}.${props.domainName}`;
+
+    //Cognito resources
+    //TODO: Allow users to provide their own user pool
+    const userPool = new cognito.UserPool(this, "SonicUserPool", {
+      featurePlan: cognito.FeaturePlan.ESSENTIALS,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      passwordPolicy: {
+        minLength: 8,
+        requireDigits: true,
+        requireLowercase: true,
+        requireSymbols: true,
+        requireUppercase: true,
+      },
+    });
+
+    NagSuppressions.addResourceSuppressions(userPool, [
+      {
+        id: "AwsSolutions-COG2",
+        reason: "This is a demo application.",
+      },
+      {
+        id: "AwsSolutions-COG3",
+        reason: "This is a demo application.",
+      },
+    ]);
+
+    const userPoolClient = new cognito.UserPoolClient(this, "Client", {
+      userPool,
+      // Required minimal configuration for use with an ELB
+      generateSecret: true,
+      authFlows: {
+        userPassword: true,
+      },
+      oAuth: {
+        flows: {
+          authorizationCodeGrant: true,
+        },
+        scopes: [cognito.OAuthScope.EMAIL],
+        callbackUrls: [`https://${fqdn}/oauth2/idpresponse`],
+      },
+    });
+
+    const cfnClient = userPoolClient.node
+      .defaultChild as cognito.CfnUserPoolClient;
+    cfnClient.addPropertyOverride("RefreshTokenValidity", 7);
+    cfnClient.addPropertyOverride("SupportedIdentityProviders", ["COGNITO"]);
+
+    const userPoolDomain = new cognito.UserPoolDomain(this, "Domain", {
+      userPool,
+      cognitoDomain: {
+        domainPrefix: `${props.apiName}-users`,
+      },
+    });
+
+    const hostedZoneId = route53.HostedZone.fromLookup(this, "hosted-zone", {
+      domainName: props.domainName,
+    });
+
+    // const container = new ecrAssets.DockerImageAsset(
+    //   this,
+    //   "sonic-server-image",
+    //   {
+    //     directory: path.join(__dirname, "..", "docker"),
+    //     platform: Platform.LINUX_AMD64,
+    //   }
+    // );
+
+    const sonicServerRole = new Role(this, "sonicServerRole", {
+      assumedBy: new ServicePrincipal("bedrock-agentcore.amazonaws.com"),
+    });
+
+    const envVars = dotenv.parse(readFileSync("../api/.env").toString("utf8"));
+
+    const runtime = new agentcore.Runtime(this, "sonic-agentcore", {
+      agentRuntimeArtifact: agentcore.AgentRuntimeArtifact.fromAsset(
+        path.join(__dirname, "..", "docker"),
+        {
+          assetName: "sonic-agentcore",
+          platform: Platform.LINUX_ARM64,
+        }
+      ),
+      runtimeName: "sonic_agentcore",
+      authorizerConfiguration:
+        agentcore.RuntimeAuthorizerConfiguration.usingCognito(userPool, [
+          userPoolClient,
+        ]),
+      executionRole: sonicServerRole,
+      environmentVariables: envVars,
+    });
+
+    sonicServerRole.addToPolicy(
+      new cdk.aws_iam.PolicyStatement({
+        actions: [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+          "bedrock:InvokeModelWithBidirectionalStream",
+        ],
+        resources: [
+          `arn:aws:bedrock:${this.region}::foundation-model/amazon.nova-2-5-sonic`,
+        ],
+      })
+    );
+
+    // Add Parameter Store permissions for MCP tool configuration
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: [
+          "ssm:GetParameter",
+          "ssm:GetParameters",
+          "ssm:PutParameter",
+          "ssm:DeleteParameter",
+          "ssm:DescribeParameters",
+        ],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/${props.apiName}/mcp/*`,
+        ],
+      })
+    );
+
+    // Add KMS permissions for SecureString decryption/encryption
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["kms:Decrypt", "kms:Encrypt", "kms:DescribeKey"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "kms:ViaService": `ssm.${this.region}.amazonaws.com`,
+          },
+        },
+      })
+    );
+
+    NagSuppressions.addResourceSuppressionsByPath(
+      this,
+      "/SonicBackendStack/sonicServerRole/DefaultPolicy/Resource",
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason: "No wildcard",
+        },
+      ]
+    );
+
+    // Create parameters in Parameter Store with environment variables from .env file
+    const parameters: Record<string, ssm.StringParameter> = {};
+
+    // Create SSM parameters for each environment variable
+    Object.entries(envVars).forEach(([key, value]) => {
+      parameters[key] = new ssm.StringParameter(this, `AppEnvVar-${key}`, {
+        parameterName: `/${props.apiName}/env/${key}`,
+        stringValue: value,
+        description: `Environment variable ${key} for ${props.apiName}`,
+        tier: ssm.ParameterTier.STANDARD,
+      });
+    });
+
+    parameters["API_NAME"] = new ssm.StringParameter(
+      this,
+      `AppEnvVar-API_NAME`,
+      {
+        parameterName: `/${props.apiName}/env/API_NAME`,
+        stringValue: props.apiName,
+        description: `Environment variable API_NAME for ${props.apiName}`,
+        tier: ssm.ParameterTier.STANDARD,
+      }
+    );
+
+    // Grant the task role permission to read the parameters
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["ssm:GetParameters", "ssm:GetParameter"],
+        resources: Object.values(parameters).map((param) => param.parameterArn),
+      })
+    );
+
+    // ECR Image Access
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+        resources: [`arn:aws:ecr:${this.region}:${this.account}:repository/*`],
+      })
+    );
+
+    // CloudWatch Logs - DescribeLogStreams and CreateLogGroup
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["logs:DescribeLogStreams", "logs:CreateLogGroup"],
+        resources: [
+          `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/*`,
+        ],
+      })
+    );
+
+    // CloudWatch Logs - DescribeLogGroups
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["logs:DescribeLogGroups"],
+        resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:*`],
+      })
+    );
+
+    // CloudWatch Logs - CreateLogStream and PutLogEvents
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["logs:CreateLogStream", "logs:PutLogEvents"],
+        resources: [
+          `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*`,
+        ],
+      })
+    );
+
+    // ECR Token Access
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["ecr:GetAuthorizationToken"],
+        resources: ["*"],
+      })
+    );
+
+    // X-Ray Tracing
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: [
+          "xray:PutTraceSegments",
+          "xray:PutTelemetryRecords",
+          "xray:GetSamplingRules",
+          "xray:GetSamplingTargets",
+        ],
+        resources: ["*"],
+      })
+    );
+
+    // CloudWatch Metrics
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": "bedrock-agentcore",
+          },
+        },
+      })
+    );
+
+    // Bedrock Agent Core - Get Workload Access Token
+    sonicServerRole.addToPolicy(
+      new PolicyStatement({
+        actions: [
+          "bedrock-agentcore:GetWorkloadAccessToken",
+          "bedrock-agentcore:GetWorkloadAccessTokenForJWT",
+          "bedrock-agentcore:GetWorkloadAccessTokenForUserId",
+        ],
+        resources: [
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/agentName-*`,
+        ],
+      })
+    );
+
+    new cdk.CfnOutput(this, "UserPool", {
+      description: "Amazon Cognito UserPool User management console",
+      value: `https://console.aws.amazon.com/cognito/v2/idp/user-pools/${userPool.userPoolId}/user-management/users`,
+    });
+
+    // Create S3 bucket for frontend code
+    const frontendBucket = new s3.Bucket(this, "FrontendBucket", {
+      bucketName: `${props.apiName}-frontend-${this.account}`,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      autoDeleteObjects: true,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      versioned: false,
+    });
+
+    NagSuppressions.addResourceSuppressions(frontendBucket, [
+      {
+        id: "AwsSolutions-S1",
+        reason:
+          "This is a static website bucket with CloudFront access logging.",
+      },
+    ]);
+
+    // Get the runtime ARN for websocket connections
+    const runtimeArn = runtime.agentRuntimeArn;
+
+    // Create CloudFront distribution with OAC
+    const distribution = new cloudfront.Distribution(this, "Distribution", {
+      comment: `CloudFront distribution for ${props.apiName}`,
+      defaultRootObject: "index.html",
+      defaultBehavior: {
+        origin: origins.S3BucketOrigin.withOriginAccessControl(frontendBucket),
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+        cachedMethods: cloudfront.CachedMethods.CACHE_GET_HEAD_OPTIONS,
+        compress: true,
+        cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+      },
+      additionalBehaviors: {
+        "/ws": {
+          origin: new origins.HttpOrigin(
+            `bedrock-agentcore.${this.region}.amazonaws.com`,
+            {
+              protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
+              httpsPort: 8080,
+              customHeaders: {
+                "X-Forwarded-Proto": "https",
+              },
+              originPath: `/runtimes/${runtimeArn.replace("/", "%2F").replace(":", "%3A")}/ws?qualifier=DEFAULT`,
+            }
+          ),
+          viewerProtocolPolicy:
+            cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+          cachedMethods: cloudfront.CachedMethods.CACHE_GET_HEAD_OPTIONS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+          originRequestPolicy:
+            cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        },
+      },
+      errorResponses: [
+        {
+          httpStatus: 404,
+          responseHttpStatus: 200,
+          responsePagePath: "/index.html",
+          ttl: cdk.Duration.minutes(5),
+        },
+        {
+          httpStatus: 403,
+          responseHttpStatus: 200,
+          responsePagePath: "/index.html",
+          ttl: cdk.Duration.minutes(5),
+        },
+      ],
+      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
+      httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
+      priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
+    });
+
+    NagSuppressions.addResourceSuppressions(distribution, [
+      {
+        id: "AwsSolutions-CFR1",
+        reason: "Geo restrictions are not required for this demo application.",
+      },
+      {
+        id: "AwsSolutions-CFR2",
+        reason: "WAF is not required for this demo application.",
+      },
+      {
+        id: "AwsSolutions-CFR3",
+        reason: "Logging is not required for this application",
+      },
+      {
+        id: "AwsSolutions-CFR4",
+        reason:
+          "Using default CloudFront certificate which enforces TLS 1.2 via minimumProtocolVersion setting.",
+      },
+    ]);
+
+    // Add bucket policy to allow CloudFront OAC access
+    frontendBucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [frontendBucket.arnForObjects("*")],
+        principals: [new iam.ServicePrincipal("cloudfront.amazonaws.com")],
+        conditions: {
+          StringEquals: {
+            "AWS:SourceArn": `arn:aws:cloudfront::${this.account}:distribution/${distribution.distributionId}`,
+          },
+        },
+      })
+    );
+
+    // Deploy frontend files to S3 (assuming the frontend is built in packages/web/dist)
+    const deployment = new s3deploy.BucketDeployment(this, "DeployFrontend", {
+      sources: [
+        s3deploy.Source.asset(path.join(__dirname, "..", "..", "web", "dist")),
+      ],
+      destinationBucket: frontendBucket,
+      distribution,
+      distributionPaths: ["/*"],
+    });
+
+    // Suppress cdk-nag warnings for the BucketDeployment Lambda
+    NagSuppressions.addResourceSuppressionsByPath(
+      this,
+      `${this.node.path}/DeployFrontend/CustomResource/Resource`, // Path to the Custom::CDKBucketDeployment resource
+      [
+        {
+          id: "AwsSolutions-L1", // Example rule ID to suppress
+          reason:
+            "This custom resource is managed by CDK and is secure for this use case.",
+        },
+      ],
+      true //
+    );
+
+    var customDeployment = this.node.children.filter((node) =>
+      node.node.id.startsWith("Custom::CDKBucketDeployment")
+    )[0].node.id;
+    NagSuppressions.addResourceSuppressions(
+      this.node
+        .findChild(customDeployment)
+        .node.findChild("ServiceRole")
+        .node.findChild("DefaultPolicy").node.defaultChild as cdk.CfnResource,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "BucketDeployment requires access to destination bucket to deploy web application files",
+        },
+      ],
+      true
+    );
+
+    NagSuppressions.addResourceSuppressions(
+      this.node.findChild(customDeployment).node.findChild("ServiceRole").node
+        .defaultChild as cdk.CfnResource,
+      [
+        {
+          id: "AwsSolutions-IAM4",
+          reason:
+            "BucketDeployment requires access to destination bucket to deploy web application files",
+        },
+      ],
+      true
+    );
+
+    NagSuppressions.addResourceSuppressions(
+      this.node.findChild(customDeployment).node
+        .defaultChild as cdk.CfnResource,
+      [
+        {
+          id: "AwsSolutions-L1",
+          reason:
+            "BucketDeployment requires access to destination bucket to deploy web application files",
+        },
+      ],
+      true
+    );
+
+    new cdk.CfnOutput(this, "AppURL", {
+      description: "Application URL",
+      value: `https://${fqdn}`,
+    });
+
+    new cdk.CfnOutput(this, "CloudFrontURL", {
+      description: "CloudFront Distribution URL",
+      value: `https://${distribution.distributionDomainName}`,
+    });
+
+    new cdk.CfnOutput(this, "FrontendBucketName", {
+      description: "S3 Bucket for Frontend",
+      value: frontendBucket.bucketName,
+    });
+
+    new cdk.CfnOutput(this, "RuntimeArn", {
+      description: "Agentcore Runtime ARN",
+      value: runtimeArn,
+    });
+  }
+}

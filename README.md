@@ -66,6 +66,8 @@ export DOMAIN_NAME=<your-domain-name>
 export API_NAME=<api-subdomain>
 ```
 
+> The application uses Amazon Nova 2.5 Sonic (`amazon.nova-2-5-sonic`), which is available in-region only in `us-east-1`, `us-west-2`, `eu-north-1` and `ap-northeast-1`. Use one of these for `AWS_REGION`. The CDK CLI takes the deployment region from `AWS_REGION` (or your profile), and `cdk synth`/`cdk deploy` fail early if it is not one of these.
+
 You can then deploy the backend via:
 
 ```bash

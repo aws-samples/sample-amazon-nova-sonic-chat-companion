@@ -364,6 +364,11 @@ io.on("connection", (socket) => {
         socket.emit("streamComplete");
       });
 
+      session.onEvent("streamRenewed", (data) => {
+        logger.log("Stream renewed for client:", socket.id, data);
+        socket.emit("streamRenewed", data);
+      });
+
       socket.on("audioInput", async (audioData) => {
         try {
           // Convert base64 string to Buffer

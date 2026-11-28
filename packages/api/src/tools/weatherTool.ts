@@ -6,9 +6,9 @@ import "dotenv/config";
 export class WeatherTool implements Tool {
   name = "getWeatherTool";
   answerInstructions =
-    "Keep the answer short. Do not mention pressure but sunset or sunrise times depending on the time of the day." +
-    "Do not consider decimal figures in numbers. When speaking about wind, mention the force not the speed. If not extreme, do not mention humidity." +
-    "If the user does not explicitly ask for detailed information only mention temperature and general conditions.";
+    "Keep the answer short: give the temperature and general conditions, rounded to whole numbers. " +
+    "Add the sunrise or sunset time, whichever comes next. Describe wind by its strength rather than its speed. " +
+    "Give further details such as humidity when the user asks for them or when conditions are extreme.";
   description =
     "getWeatherTool is a tool for getting current weather for a location from OpenWeather API";
   private apiKey: string = process.env.OPENWEATHER_API_KEY || "";

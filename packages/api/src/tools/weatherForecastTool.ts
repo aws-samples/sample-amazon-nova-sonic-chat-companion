@@ -6,9 +6,8 @@ import "dotenv/config";
 export class WeatherForecastTool implements Tool {
   name = "getWeatherForecastTool";
   answerInstructions =
-    "Keep the answer short. Do not mention pressure but sunset or sunrise times depending on the time of the day." +
-    "Do not consider decimal figures in numbers. When speaking about wind, mention the force not the speed. If not extreme, do not mention humidity." +
-    "If the user does not explicitly ask for detailed information only mention temperature and general conditions.";
+    "Keep the answer short: give the temperature and general conditions for the time the user asks about, rounded to whole numbers. " +
+    "Give further details such as humidity when the user asks for them or when conditions are extreme.";
   description =
     "getWeatherForecastTool is a tool for getting weather forecast data for a location for the next 5 days with a 3hrs granularity from OpenWeather API";
   private apiKey: string = process.env.OPENWEATHER_API_KEY || "";

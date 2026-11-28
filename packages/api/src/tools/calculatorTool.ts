@@ -5,7 +5,7 @@ import { ToolRunner } from "./toolRunner";
 export class CalculatorTool implements Tool {
   name = "calculatorTool";
   description = "calculatorTool can perform basic mathematical calculations";
-  answerInstructions = "Be clear and concise. Do not repeat yourself";
+  answerInstructions = "State the result clearly in one short sentence.";
 
   public async run(input: object): Promise<object> {
     console.log("calculatorTool", { input });

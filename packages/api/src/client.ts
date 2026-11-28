@@ -20,6 +20,8 @@ import {
   DefaultAudioOutputConfiguration,
   DefaultSystemPrompt,
   DefaultTextConfiguration,
+  NovaSonicModelId,
+  SessionRenewalConfiguration,
 } from "./consts";
 import { ToolRunner } from "./tools/toolRunner";
 export interface S2SBidirectionalStreamClientConfig {
@@ -157,22 +159,54 @@ export class StreamSession {
   }
 }
 
-// Session data type
-interface SessionData {
+type HistoryMessage = { role: string; message: string };
+
+// A single InvokeModelWithBidirectionalStream connection. A session owns one
+// current stream and replaces it when the connection approaches its time limit.
+interface StreamState {
+  id: number;
   queue: Array<any>;
   queueSignal: Subject<void>;
   closeSignal: Subject<void>;
+  promptName: string;
+  audioContentId: string;
+  isActive: boolean;
+  isPromptStartSent: boolean;
+  isAudioContentStartSent: boolean;
+  startedAt: number;
+}
+
+// Conversation state used to find a safe moment to renew the stream
+interface TurnState {
+  contents: Map<string, { role: string; type: string; stage?: string }>;
+  openAssistantContents: Set<string>;
+  pendingToolUses: number;
+  lastUserSpeechAt: number;
+  lastUserTranscriptAt: number;
+  lastAssistantEndTurnAt: number;
+  lastModelEventAt: number;
+}
+
+// Session data type
+interface SessionData {
+  stream: StreamState;
+  nextStreamId: number;
   responseSubject: Subject<any>;
   toolUseContent: any;
   toolUseId: string;
   toolName: string;
   responseHandlers: Map<string, (data: any) => void>;
-  promptName: string;
   inferenceConfig: InferenceConfig;
   isActive: boolean;
-  isPromptStartSent: boolean;
-  isAudioContentStartSent: boolean;
-  audioContentId: string;
+  // Setup replayed into a renewed stream
+  voiceId?: string;
+  systemPrompt?: { textConfig: typeof DefaultTextConfiguration; content: string };
+  baseHistory: HistoryMessage[];
+  audioConfig?: typeof DefaultAudioInputConfiguration;
+  transcript: HistoryMessage[];
+  turn: TurnState;
+  isRenewing: boolean;
+  renewalTimer?: NodeJS.Timeout;
 }
 
 export class S2SBidirectionalStreamClient {
@@ -240,25 +274,51 @@ export class S2SBidirectionalStreamClient {
     }
 
     const session: SessionData = {
-      queue: [],
-      queueSignal: new Subject<void>(),
-      closeSignal: new Subject<void>(),
+      stream: this.createStreamState(0),
+      nextStreamId: 1,
       responseSubject: new Subject<any>(),
       toolUseContent: null,
       toolUseId: "",
       toolName: "",
       responseHandlers: new Map(),
-      promptName: randomUUID(),
       inferenceConfig: config?.inferenceConfig ?? this.inferenceConfig,
       isActive: true,
-      isPromptStartSent: false,
-      isAudioContentStartSent: false,
-      audioContentId: randomUUID(),
+      baseHistory: [],
+      transcript: [],
+      turn: this.createTurnState(),
+      isRenewing: false,
     };
 
     this.activeSessions.set(sessionId, session);
 
     return new StreamSession(sessionId, this);
+  }
+
+  private createStreamState(id: number): StreamState {
+    return {
+      id,
+      queue: [],
+      queueSignal: new Subject<void>(),
+      closeSignal: new Subject<void>(),
+      promptName: randomUUID(),
+      audioContentId: randomUUID(),
+      isActive: true,
+      isPromptStartSent: false,
+      isAudioContentStartSent: false,
+      startedAt: Date.now(),
+    };
+  }
+
+  private createTurnState(): TurnState {
+    return {
+      contents: new Map(),
+      openAssistantContents: new Set(),
+      pendingToolUses: 0,
+      lastUserSpeechAt: 0,
+      lastUserTranscriptAt: 0,
+      lastAssistantEndTurnAt: 0,
+      lastModelEventAt: 0,
+    };
   }
 
   private async processToolUse(
@@ -273,38 +333,50 @@ export class S2SBidirectionalStreamClient {
     return res as Object;
   }
 
-  // Stream audio for a specific session
+  // Start the bidirectional stream for a specific session
   public async initiateSession(sessionId: string): Promise<void> {
     const session = this.activeSessions.get(sessionId);
     if (!session) {
       throw new Error(`Stream session ${sessionId} not found`);
     }
 
+    logger.debug(`Setting up initial events for session ${sessionId}...`);
+    this.queueSessionStart(session, session.stream);
+    this.startRenewalMonitor(sessionId);
+    await this.runStream(sessionId, session.stream);
+  }
+
+  private async runStream(sessionId: string, stream: StreamState) {
+    const session = this.activeSessions.get(sessionId);
+    if (!session) return;
+
     try {
-      // Set up initial events for this session
-      this.setupSessionStartEvent(sessionId);
-
-      // Create the bidirectional stream with session-specific async iterator
-      const asyncIterable = this.createSessionAsyncIterable(sessionId);
-
-      logger.log(`Starting bidirectional stream for session ${sessionId}...`);
+      logger.log(
+        `Starting bidirectional stream #${stream.id} for session ${sessionId}...`
+      );
 
       const response = await this.bedrockRuntimeClient.send(
         new InvokeModelWithBidirectionalStreamCommand({
-          modelId: "amazon.nova-sonic-v1:0",
-          body: asyncIterable,
+          modelId: NovaSonicModelId,
+          body: this.createStreamAsyncIterable(sessionId, stream),
         })
       );
 
       logger.log(
-        `Stream established for session ${sessionId}, processing responses...`
+        `Stream #${stream.id} established for session ${sessionId}, processing responses...`
       );
 
-      // Process responses for this session
-      await this.processResponseStream(sessionId, response);
+      await this.processResponseStream(sessionId, stream, response);
     } catch (error) {
+      if (session.stream !== stream) {
+        logger.log(
+          `Retired stream #${stream.id} of session ${sessionId} ended with error:`,
+          error
+        );
+        return;
+      }
       logger.error(`Error in session ${sessionId}:`, error);
-      this.dispatchEventForSession(sessionId, "error", {
+      this.dispatchEvent(sessionId, "error", {
         source: "bidirectionalStream",
         error,
       });
@@ -316,52 +388,10 @@ export class S2SBidirectionalStreamClient {
     }
   }
 
-  // Dispatch events to handlers for a specific session
-  private dispatchEventForSession(
+  private createStreamAsyncIterable(
     sessionId: string,
-    eventType: string,
-    data: any
-  ): void {
-    const session = this.activeSessions.get(sessionId);
-    if (!session) return;
-
-    const handler = session.responseHandlers.get(eventType);
-    if (handler) {
-      try {
-        handler(data);
-      } catch (e) {
-        logger.error(
-          `Error in ${eventType} handler for session ${sessionId}:`,
-          e
-        );
-      }
-    }
-
-    // Also dispatch to "any" handlers
-    const anyHandler = session.responseHandlers.get("any");
-    if (anyHandler) {
-      try {
-        anyHandler({ type: eventType, data });
-      } catch (e) {
-        logger.error(`Error in 'any' handler for session ${sessionId}:`, e);
-      }
-    }
-  }
-
-  private createSessionAsyncIterable(
-    sessionId: string
+    stream: StreamState
   ): AsyncIterable<InvokeModelWithBidirectionalStreamInput> {
-    if (!this.isSessionActive(sessionId)) {
-      logger.log(
-        `Cannot create async iterable: Session ${sessionId} not active`
-      );
-      return {
-        [Symbol.asyncIterator]: () => ({
-          next: async () => ({ value: undefined, done: true }),
-        }),
-      };
-    }
-
     const session = this.activeSessions.get(sessionId);
     if (!session) {
       throw new Error(
@@ -369,30 +399,38 @@ export class S2SBidirectionalStreamClient {
       );
     }
 
+    // When the current stream ends the whole session ends; a retired stream
+    // ending is expected and does not affect the session.
+    const deactivate = () => {
+      stream.isActive = false;
+      if (session.stream === stream) session.isActive = false;
+    };
+
     let eventCount = 0;
 
     return {
       [Symbol.asyncIterator]: () => {
-        logger.log(`AsyncIterable iterator requested for session ${sessionId}`);
+        logger.log(
+          `AsyncIterable iterator requested for stream #${stream.id} of session ${sessionId}`
+        );
 
         return {
           next: async (): Promise<
             IteratorResult<InvokeModelWithBidirectionalStreamInput>
           > => {
             try {
-              // Check if session is still active
-              if (!session.isActive || !this.activeSessions.has(sessionId)) {
+              if (!stream.isActive || !session.isActive) {
                 logger.log(
-                  `Iterator closing for session ${sessionId}, done=true`
+                  `Iterator closing for stream #${stream.id} of session ${sessionId}, done=true`
                 );
                 return { value: undefined, done: true };
               }
               // Wait for items in the queue or close signal
-              if (session.queue.length === 0) {
+              if (stream.queue.length === 0) {
                 try {
                   await Promise.race([
-                    firstValueFrom(session.queueSignal.pipe(take(1))),
-                    firstValueFrom(session.closeSignal.pipe(take(1))).then(
+                    firstValueFrom(stream.queueSignal.pipe(take(1))),
+                    firstValueFrom(stream.closeSignal.pipe(take(1))).then(
                       () => {
                         throw new Error("Stream closed");
                       }
@@ -402,12 +440,12 @@ export class S2SBidirectionalStreamClient {
                   if (error instanceof Error) {
                     if (
                       error.message === "Stream closed" ||
-                      !session.isActive
+                      !stream.isActive
                     ) {
-                      // This is an expected condition when closing the session
-                      if (this.activeSessions.has(sessionId)) {
-                        logger.log(`Session \${sessionId} closed during wait`);
-                      }
+                      // This is an expected condition when closing the stream
+                      logger.log(
+                        `Stream #${stream.id} of session ${sessionId} closed during wait`
+                      );
                       return { value: undefined, done: true };
                     }
                   } else {
@@ -416,20 +454,19 @@ export class S2SBidirectionalStreamClient {
                 }
               }
 
-              // If queue is still empty or session is inactive, we're done
-              if (session.queue.length === 0 || !session.isActive) {
-                logger.log(`Queue empty or session inactive: ${sessionId}`);
+              // If queue is still empty or stream is inactive, we're done
+              if (stream.queue.length === 0 || !stream.isActive) {
+                logger.log(
+                  `Queue empty or stream #${stream.id} inactive: ${sessionId}`
+                );
                 return { value: undefined, done: true };
               }
 
-              // Get next item from the session's queue
-              const nextEvent = session.queue.shift();
+              const nextEvent = stream.queue.shift();
               eventCount++;
-              if (nextEvent.event.audioInput) {
-                //if (process.env.PROD === undefined) process.stdout.write(".");
-              } else {
+              if (!nextEvent.event.audioInput) {
                 logger.log(
-                  `Sending event #${eventCount} for session ${sessionId}: ${JSON.stringify(
+                  `Sending event #${eventCount} on stream #${stream.id} for session ${sessionId}: ${JSON.stringify(
                     nextEvent
                   ).substring(0, 100)}...`
                 );
@@ -445,7 +482,7 @@ export class S2SBidirectionalStreamClient {
               };
             } catch (error) {
               logger.error(`Error in session ${sessionId} iterator:`, error);
-              session.isActive = false;
+              deactivate();
               return { value: undefined, done: true };
             }
           },
@@ -453,8 +490,10 @@ export class S2SBidirectionalStreamClient {
           return: async (): Promise<
             IteratorResult<InvokeModelWithBidirectionalStreamInput>
           > => {
-            logger.debug(`Iterator return() called for session ${sessionId}`);
-            session.isActive = false;
+            logger.debug(
+              `Iterator return() called for stream #${stream.id} of session ${sessionId}`
+            );
+            deactivate();
             return { value: undefined, done: true };
           },
 
@@ -464,10 +503,10 @@ export class S2SBidirectionalStreamClient {
             IteratorResult<InvokeModelWithBidirectionalStreamInput>
           > => {
             logger.error(
-              `Iterator throw() called for session ${sessionId} with error:`,
+              `Iterator throw() called for stream #${stream.id} of session ${sessionId} with error:`,
               error
             );
-            session.isActive = false;
+            deactivate();
             throw error;
           },
         };
@@ -478,6 +517,7 @@ export class S2SBidirectionalStreamClient {
   // Process the response stream from AWS Bedrock
   private async processResponseStream(
     sessionId: string,
+    stream: StreamState,
     response: any
   ): Promise<void> {
     const session = this.activeSessions.get(sessionId);
@@ -492,6 +532,10 @@ export class S2SBidirectionalStreamClient {
           break;
         }
 
+        // A retired stream is drained until it closes, but its output belongs
+        // to a conversation state that has moved to the new stream.
+        if (session.stream !== stream) continue;
+
         if (event.chunk?.bytes) {
           try {
             this.updateSessionActivity(sessionId);
@@ -500,18 +544,29 @@ export class S2SBidirectionalStreamClient {
             try {
               const jsonResponse = JSON.parse(textResponse);
               if (jsonResponse.event?.contentStart) {
+                this.trackResponseEvent(
+                  session,
+                  "contentStart",
+                  jsonResponse.event.contentStart
+                );
                 this.dispatchEvent(
                   sessionId,
                   "contentStart",
                   jsonResponse.event.contentStart
                 );
               } else if (jsonResponse.event?.textOutput) {
+                this.trackResponseEvent(
+                  session,
+                  "textOutput",
+                  jsonResponse.event.textOutput
+                );
                 this.dispatchEvent(
                   sessionId,
                   "textOutput",
                   jsonResponse.event.textOutput
                 );
               } else if (jsonResponse.event?.audioOutput) {
+                session.turn.lastModelEventAt = Date.now();
                 this.dispatchEvent(
                   sessionId,
                   "audioOutput",
@@ -531,6 +586,7 @@ export class S2SBidirectionalStreamClient {
                 session.toolUseContent = jsonResponse.event.toolUse;
                 session.toolUseId = jsonResponse.event.toolUse.toolUseId;
                 session.toolName = jsonResponse.event.toolUse.toolName;
+                session.turn.pendingToolUses++;
               } else if (
                 jsonResponse.event?.contentEnd &&
                 jsonResponse.event?.contentEnd?.type === "TOOL"
@@ -547,31 +603,40 @@ export class S2SBidirectionalStreamClient {
                   toolName: session.toolName,
                 });
 
-                logger.debug("calling tooluse");
-                // Call external model
-                const externalModelResult = await this.processToolUse(
-                  session.toolName,
-                  session.toolUseContent.content
-                );
+                const toolUseId = session.toolUseId;
+                try {
+                  const externalModelResult = await this.processToolUse(
+                    session.toolName,
+                    session.toolUseContent.content
+                  );
 
-                // Send tool result
-                this.sendToolResult(
-                  sessionId,
-                  session.toolUseId,
-                  externalModelResult
-                );
+                  this.sendToolResult(
+                    sessionId,
+                    stream,
+                    toolUseId,
+                    externalModelResult
+                  );
 
-                // Also dispatch event about tool result
-                this.dispatchEvent(sessionId, "toolResult", {
-                  toolUseId: session.toolUseId,
-                  result: externalModelResult,
-                });
+                  this.dispatchEvent(sessionId, "toolResult", {
+                    toolUseId,
+                    result: externalModelResult,
+                  });
+                } finally {
+                  session.turn.pendingToolUses = Math.max(
+                    0,
+                    session.turn.pendingToolUses - 1
+                  );
+                }
               } else {
                 // Handle other events
                 const eventKeys = Object.keys(jsonResponse.event || {});
                 logger.debug(`Event keys for session ${sessionId}:`, eventKeys);
-                logger.debug(`Handling other events`);
                 if (eventKeys.length > 0) {
+                  this.trackResponseEvent(
+                    session,
+                    eventKeys[0],
+                    jsonResponse.event[eventKeys[0]]
+                  );
                   this.dispatchEvent(
                     sessionId,
                     eventKeys[0],
@@ -614,6 +679,13 @@ export class S2SBidirectionalStreamClient {
         }
       }
 
+      if (session.stream !== stream) {
+        logger.log(
+          `Retired stream #${stream.id} of session ${sessionId} completed`
+        );
+        return;
+      }
+
       logger.debug(
         `Response stream processing complete for session ${sessionId}`
       );
@@ -621,12 +693,18 @@ export class S2SBidirectionalStreamClient {
         timestamp: new Date().toISOString(),
       });
     } catch (error) {
+      if (session.stream !== stream) {
+        logger.log(
+          `Retired stream #${stream.id} of session ${sessionId} ended with error:`,
+          error
+        );
+        return;
+      }
       logger.error(
         `Error processing response stream for session ${sessionId}:`,
         error
       );
-      const session = this.activeSessions.get(sessionId);
-      if (!session) {
+      if (!this.activeSessions.has(sessionId)) {
         logger.error(`Session ${sessionId} not found -likely already closed`);
         return;
       }
@@ -638,24 +716,268 @@ export class S2SBidirectionalStreamClient {
     }
   }
 
-  // Add an event to a session's queue
+  // Follow the conversation to know when it is safe to renew the stream, and
+  // keep a transcript to replay as history into the renewed stream.
+  private trackResponseEvent(
+    session: SessionData,
+    eventType: string,
+    data: any
+  ): void {
+    const turn = session.turn;
+    const now = Date.now();
+    turn.lastModelEventAt = now;
+
+    switch (eventType) {
+      case "contentStart": {
+        let stage: string | undefined;
+        if (data.additionalModelFields) {
+          try {
+            stage = JSON.parse(data.additionalModelFields).generationStage;
+          } catch {
+            // Ignore malformed additional fields
+          }
+        }
+        turn.contents.set(data.contentId, {
+          role: data.role,
+          type: data.type,
+          stage,
+        });
+        if (data.role === "ASSISTANT") {
+          turn.openAssistantContents.add(data.contentId);
+        }
+        break;
+      }
+      case "textOutput": {
+        const meta = turn.contents.get(data.contentId);
+        const role = data.role ?? meta?.role;
+        if (role === "USER") turn.lastUserTranscriptAt = now;
+        if (
+          (role === "USER" || role === "ASSISTANT") &&
+          meta?.stage !== "SPECULATIVE" &&
+          !isInterruptionMarker(data.content)
+        ) {
+          this.appendTranscript(session, role, data.content);
+        }
+        break;
+      }
+      case "contentEnd": {
+        const meta = turn.contents.get(data.contentId);
+        turn.contents.delete(data.contentId);
+        turn.openAssistantContents.delete(data.contentId);
+        if (
+          meta?.role === "ASSISTANT" &&
+          data.stopReason?.toUpperCase() === "END_TURN"
+        ) {
+          turn.lastAssistantEndTurnAt = now;
+        }
+        break;
+      }
+    }
+  }
+
+  private appendTranscript(
+    session: SessionData,
+    role: string,
+    content: string
+  ): void {
+    if (!content?.trim()) return;
+    const last = session.transcript[session.transcript.length - 1];
+    if (last && last.role === role) {
+      last.message = `${last.message} ${content}`;
+    } else {
+      session.transcript.push({ role, message: content });
+    }
+  }
+
+  // The history replayed into a renewed stream: the history the client sent
+  // at the start plus what was said since, trimmed to the most recent turns.
+  private buildRenewalHistory(session: SessionData): HistoryMessage[] {
+    const { maxHistoryMessageChars, maxHistoryTotalChars } =
+      SessionRenewalConfiguration;
+    const messages = [...session.baseHistory, ...session.transcript]
+      .filter(
+        (m) =>
+          (m.role === "USER" || m.role === "ASSISTANT") && m.message?.trim()
+      )
+      .map((m) => ({
+        role: m.role,
+        message:
+          m.message.length > maxHistoryMessageChars
+            ? m.message.slice(-maxHistoryMessageChars)
+            : m.message,
+      }));
+
+    const result: HistoryMessage[] = [];
+    let total = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      total += messages[i].message.length;
+      if (total > maxHistoryTotalChars) break;
+      result.unshift(messages[i]);
+    }
+    return result;
+  }
+
+  private isAtTurnBoundary(session: SessionData): boolean {
+    const { userSilenceMs, fallbackQuietMs } = SessionRenewalConfiguration;
+    const turn = session.turn;
+    const now = Date.now();
+
+    if (turn.pendingToolUses > 0 || turn.openAssistantContents.size > 0) {
+      return false;
+    }
+    if (now - turn.lastUserSpeechAt < userSilenceMs) return false;
+
+    // The model has finished answering everything the user said
+    if (turn.lastUserSpeechAt <= turn.lastAssistantEndTurnAt) return true;
+
+    // The user audio produced no transcript and nothing has happened since
+    return (
+      turn.lastUserTranscriptAt <= turn.lastAssistantEndTurnAt &&
+      now - Math.max(turn.lastUserSpeechAt, turn.lastModelEventAt) >
+        fallbackQuietMs
+    );
+  }
+
+  private startRenewalMonitor(sessionId: string): void {
+    const session = this.activeSessions.get(sessionId);
+    if (!session || session.renewalTimer) return;
+
+    const { checkIntervalMs } = SessionRenewalConfiguration;
+
+    session.renewalTimer = setInterval(() => {
+      const current = this.activeSessions.get(sessionId);
+      if (!current || !current.isActive) {
+        clearInterval(session.renewalTimer);
+        return;
+      }
+      if (
+        current.isRenewing ||
+        !current.stream.isAudioContentStartSent ||
+        current.turn.pendingToolUses > 0
+      ) {
+        return;
+      }
+
+      const { softThresholdMs, hardThresholdMs } = SessionRenewalConfiguration;
+      const age = Date.now() - current.stream.startedAt;
+      if (age >= hardThresholdMs) {
+        this.renewStream(sessionId, "time limit");
+      } else if (age >= softThresholdMs && this.isAtTurnBoundary(current)) {
+        this.renewStream(sessionId, "turn boundary");
+      }
+    }, checkIntervalMs);
+    session.renewalTimer.unref?.();
+  }
+
+  private stopRenewalMonitor(session: SessionData): void {
+    if (session.renewalTimer) {
+      clearInterval(session.renewalTimer);
+      session.renewalTimer = undefined;
+    }
+  }
+
+  // Replace the session's stream with a new one, replaying the setup and the
+  // conversation so far, then close the old stream.
+  private async renewStream(sessionId: string, reason: string): Promise<void> {
+    const session = this.activeSessions.get(sessionId);
+    if (!session || !session.isActive || session.isRenewing) return;
+
+    session.isRenewing = true;
+    const oldStream = session.stream;
+    try {
+      const newStream = this.createStreamState(session.nextStreamId++);
+      const history = this.buildRenewalHistory(session);
+
+      this.queueSessionStart(session, newStream);
+      if (oldStream.isPromptStartSent) {
+        this.queuePromptStart(newStream, session.voiceId);
+      }
+      if (session.systemPrompt) {
+        this.queueSystemPrompt(
+          newStream,
+          session.systemPrompt.textConfig,
+          session.systemPrompt.content
+        );
+      }
+      if (history.length > 0) {
+        this.queueHistory(newStream, DefaultTextConfiguration, history);
+      }
+      if (oldStream.isAudioContentStartSent) {
+        this.queueAudioContentStart(
+          newStream,
+          session.audioConfig ?? DefaultAudioInputConfiguration
+        );
+      }
+
+      // From here on, audio from the client goes to the new stream
+      session.stream = newStream;
+      session.turn = this.createTurnState();
+
+      logger.log(
+        `Renewing stream for session ${sessionId} (${reason}): #${oldStream.id} -> #${newStream.id}, replaying ${history.length} history messages`
+      );
+      this.dispatchEvent(sessionId, "streamRenewed", {
+        reason,
+        previousStreamAgeMs: Date.now() - oldStream.startedAt,
+        historyMessages: history.length,
+      });
+
+      void this.runStream(sessionId, newStream);
+      await this.retireStream(oldStream);
+    } catch (error) {
+      logger.error(`Error renewing stream for session ${sessionId}:`, error);
+    } finally {
+      session.isRenewing = false;
+    }
+  }
+
+  private async retireStream(stream: StreamState): Promise<void> {
+    if (stream.isAudioContentStartSent) {
+      this.enqueue(stream, {
+        event: {
+          contentEnd: {
+            promptName: stream.promptName,
+            contentName: stream.audioContentId,
+          },
+        },
+      });
+    }
+    if (stream.isPromptStartSent) {
+      this.enqueue(stream, {
+        event: { promptEnd: { promptName: stream.promptName } },
+      });
+    }
+    this.enqueue(stream, { event: { sessionEnd: {} } });
+
+    // Give the iterator time to send the closing events
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    this.closeStream(stream);
+  }
+
+  private closeStream(stream: StreamState): void {
+    if (!stream.isActive) return;
+    stream.isActive = false;
+    stream.closeSignal.next();
+    stream.closeSignal.complete();
+  }
+
+  private enqueue(stream: StreamState, event: any): void {
+    if (!stream.isActive) return;
+    stream.queue.push(event);
+    stream.queueSignal.next();
+  }
+
+  // Add an event to the current stream of a session
   private addEventToSessionQueue(sessionId: string, event: any): void {
     const session = this.activeSessions.get(sessionId);
     if (!session || !session.isActive) return;
 
     this.updateSessionActivity(sessionId);
-    session.queue.push(event);
-    session.queueSignal.next();
+    this.enqueue(session.stream, event);
   }
 
-  // Set up initial events for a session
-  private setupSessionStartEvent(sessionId: string): void {
-    logger.debug(`Setting up initial events for session ${sessionId}...`);
-    const session = this.activeSessions.get(sessionId);
-    if (!session) return;
-
-    // Session start event
-    this.addEventToSessionQueue(sessionId, {
+  private queueSessionStart(session: SessionData, stream: StreamState): void {
+    this.enqueue(stream, {
       event: {
         sessionStart: {
           inferenceConfiguration: session.inferenceConfig,
@@ -663,15 +985,12 @@ export class S2SBidirectionalStreamClient {
       },
     });
   }
-  public setupPromptStartEvent(sessionId: string, voiceId?: string): void {
-    logger.debug(`Setting up prompt start event for session ${sessionId}...`);
-    const session = this.activeSessions.get(sessionId);
-    if (!session) return;
-    // Prompt start event
-    this.addEventToSessionQueue(sessionId, {
+
+  private queuePromptStart(stream: StreamState, voiceId?: string): void {
+    this.enqueue(stream, {
       event: {
         promptStart: {
-          promptName: session.promptName,
+          promptName: stream.promptName,
           textOutputConfiguration: {
             mediaType: "text/plain",
           },
@@ -688,54 +1007,107 @@ export class S2SBidirectionalStreamClient {
         },
       },
     });
-    session.isPromptStartSent = true;
+    stream.isPromptStartSent = true;
+  }
+
+  private queueTextContent(
+    stream: StreamState,
+    textConfig: typeof DefaultTextConfiguration,
+    role: string,
+    content: string
+  ): void {
+    const contentName = randomUUID();
+    this.enqueue(stream, {
+      event: {
+        contentStart: {
+          promptName: stream.promptName,
+          contentName,
+          type: "TEXT",
+          role,
+          interactive: true,
+          textInputConfiguration: textConfig,
+        },
+      },
+    });
+    this.enqueue(stream, {
+      event: {
+        textInput: {
+          promptName: stream.promptName,
+          contentName,
+          content,
+        },
+      },
+    });
+    this.enqueue(stream, {
+      event: {
+        contentEnd: {
+          promptName: stream.promptName,
+          contentName,
+        },
+      },
+    });
+  }
+
+  private queueSystemPrompt(
+    stream: StreamState,
+    textConfig: typeof DefaultTextConfiguration,
+    content: string
+  ): void {
+    this.queueTextContent(stream, textConfig, "SYSTEM", content);
+  }
+
+  private queueHistory(
+    stream: StreamState,
+    textConfig: typeof DefaultTextConfiguration,
+    history: HistoryMessage[]
+  ): void {
+    history.forEach((m) =>
+      this.queueTextContent(stream, textConfig, m.role, m.message)
+    );
+  }
+
+  private queueAudioContentStart(
+    stream: StreamState,
+    audioConfig: typeof DefaultAudioInputConfiguration
+  ): void {
+    this.enqueue(stream, {
+      event: {
+        contentStart: {
+          promptName: stream.promptName,
+          contentName: stream.audioContentId,
+          type: "AUDIO",
+          role: "USER",
+          interactive: true,
+          audioInputConfiguration: audioConfig,
+        },
+      },
+    });
+    stream.isAudioContentStartSent = true;
+  }
+
+  public setupPromptStartEvent(sessionId: string, voiceId?: string): void {
+    logger.debug(`Setting up prompt start event for session ${sessionId}...`);
+    const session = this.activeSessions.get(sessionId);
+    if (!session || !session.isActive) return;
+    this.updateSessionActivity(sessionId);
+    session.voiceId = voiceId;
+    this.queuePromptStart(session.stream, voiceId);
   }
 
   public setupHistoryEvent(
     sessionId: string,
     textConfig: typeof DefaultTextConfiguration = DefaultTextConfiguration,
-    historyContent: { role: string; message: string }[]
+    historyContent: HistoryMessage[]
   ) {
-    logger.debug(`Setting up systemPrompt events for session ${sessionId}...`);
+    logger.debug(`Setting up history events for session ${sessionId}...`);
     const session = this.activeSessions.get(sessionId);
-    if (!session) return;
-    // Text content start
-    historyContent.forEach((m) => {
-      const textPromptID = randomUUID();
-      this.addEventToSessionQueue(sessionId, {
-        event: {
-          contentStart: {
-            promptName: session.promptName,
-            contentName: textPromptID,
-            type: "TEXT",
-            role: m.role,
-            interactive: true,
-            textInputConfiguration: textConfig,
-          },
-        },
-      });
-
-      // Text input content
-      this.addEventToSessionQueue(sessionId, {
-        event: {
-          textInput: {
-            promptName: session.promptName,
-            contentName: textPromptID,
-            content: m.message,
-          },
-        },
-      });
-
-      // Text content end
-      this.addEventToSessionQueue(sessionId, {
-        event: {
-          contentEnd: {
-            promptName: session.promptName,
-            contentName: textPromptID,
-          },
-        },
-      });
-    });
+    if (!session || !session.isActive) return;
+    this.updateSessionActivity(sessionId);
+    session.baseHistory = historyContent.map((m) => ({
+      role: m.role,
+      message: m.message,
+    }));
+    this.queueHistory(session.stream, textConfig, historyContent);
   }
 
   public setupSystemPromptEvent(
@@ -745,42 +1117,10 @@ export class S2SBidirectionalStreamClient {
   ): void {
     logger.debug(`Setting up systemPrompt events for session ${sessionId}...`);
     const session = this.activeSessions.get(sessionId);
-    if (!session) return;
-    // Text content start
-    const textPromptID = randomUUID();
-    this.addEventToSessionQueue(sessionId, {
-      event: {
-        contentStart: {
-          promptName: session.promptName,
-          contentName: textPromptID,
-          type: "TEXT",
-          role: "SYSTEM",
-          interactive: true,
-          textInputConfiguration: textConfig,
-        },
-      },
-    });
-
-    // Text input content
-    this.addEventToSessionQueue(sessionId, {
-      event: {
-        textInput: {
-          promptName: session.promptName,
-          contentName: textPromptID,
-          content: systemPromptContent,
-        },
-      },
-    });
-
-    // Text content end
-    this.addEventToSessionQueue(sessionId, {
-      event: {
-        contentEnd: {
-          promptName: session.promptName,
-          contentName: textPromptID,
-        },
-      },
-    });
+    if (!session || !session.isActive) return;
+    this.updateSessionActivity(sessionId);
+    session.systemPrompt = { textConfig, content: systemPromptContent };
+    this.queueSystemPrompt(session.stream, textConfig, systemPromptContent);
   }
 
   public setupStartAudioEvent(
@@ -791,23 +1131,11 @@ export class S2SBidirectionalStreamClient {
       `Setting up startAudioContent event for session ${sessionId}...`
     );
     const session = this.activeSessions.get(sessionId);
-    if (!session) return;
-
-    logger.debug(`Using audio content ID: ${session.audioContentId}`);
-    // Audio content start
-    this.addEventToSessionQueue(sessionId, {
-      event: {
-        contentStart: {
-          promptName: session.promptName,
-          contentName: session.audioContentId,
-          type: "AUDIO",
-          role: "USER",
-          interactive: true,
-          audioInputConfiguration: audioConfig,
-        },
-      },
-    });
-    session.isAudioContentStartSent = true;
+    if (!session || !session.isActive) return;
+    this.updateSessionActivity(sessionId);
+    session.audioConfig = audioConfig;
+    logger.debug(`Using audio content ID: ${session.stream.audioContentId}`);
+    this.queueAudioContentStart(session.stream, audioConfig);
     logger.debug(`Initial events setup complete for session ${sessionId}`);
   }
 
@@ -817,43 +1145,51 @@ export class S2SBidirectionalStreamClient {
     audioData: Buffer
   ): Promise<void> {
     const session = this.activeSessions.get(sessionId);
-    if (!session || !session.isActive || !session.audioContentId) {
+    if (!session || !session.isActive || !session.stream.audioContentId) {
       throw new Error(`Invalid session ${sessionId} for audio streaming`);
     }
-    // Convert audio to base64
-    const base64Data = audioData.toString("base64");
+
+    if (isSpeech(audioData)) {
+      session.turn.lastUserSpeechAt = Date.now();
+    }
 
     this.addEventToSessionQueue(sessionId, {
       event: {
         audioInput: {
-          promptName: session.promptName,
-          contentName: session.audioContentId,
-          content: base64Data,
+          promptName: session.stream.promptName,
+          contentName: session.stream.audioContentId,
+          content: audioData.toString("base64"),
         },
       },
     });
   }
 
-  // Send tool result back to the model
-  private async sendToolResult(
+  // Send tool result back to the stream that requested it
+  private sendToolResult(
     sessionId: string,
+    stream: StreamState,
     toolUseId: string,
     result: any
-  ): Promise<void> {
+  ): void {
     const session = this.activeSessions.get(sessionId);
-    logger.debug("inside tool result");
     if (!session || !session.isActive) return;
+    if (session.stream !== stream || !stream.isActive) {
+      logger.log(
+        `Dropping tool result ${toolUseId} for retired stream #${stream.id} of session ${sessionId}`
+      );
+      return;
+    }
 
     logger.debug(
       `Sending tool result for session ${sessionId}, tool use ID: ${toolUseId}`
     );
+    this.updateSessionActivity(sessionId);
     const contentId = randomUUID();
 
-    // Tool content start
-    this.addEventToSessionQueue(sessionId, {
+    this.enqueue(stream, {
       event: {
         contentStart: {
-          promptName: session.promptName,
+          promptName: stream.promptName,
           contentName: contentId,
           interactive: false,
           type: "TOOL",
@@ -869,24 +1205,22 @@ export class S2SBidirectionalStreamClient {
       },
     });
 
-    // Tool content input
     const resultContent =
       typeof result === "string" ? result : JSON.stringify(result);
-    this.addEventToSessionQueue(sessionId, {
+    this.enqueue(stream, {
       event: {
         toolResult: {
-          promptName: session.promptName,
+          promptName: stream.promptName,
           contentName: contentId,
           content: resultContent,
         },
       },
     });
 
-    // Tool content end
-    this.addEventToSessionQueue(sessionId, {
+    this.enqueue(stream, {
       event: {
         contentEnd: {
-          promptName: session.promptName,
+          promptName: stream.promptName,
           contentName: contentId,
         },
       },
@@ -897,13 +1231,13 @@ export class S2SBidirectionalStreamClient {
 
   public async sendContentEnd(sessionId: string): Promise<void> {
     const session = this.activeSessions.get(sessionId);
-    if (!session || !session.isAudioContentStartSent) return;
+    if (!session || !session.stream.isAudioContentStartSent) return;
 
-    await this.addEventToSessionQueue(sessionId, {
+    this.addEventToSessionQueue(sessionId, {
       event: {
         contentEnd: {
-          promptName: session.promptName,
-          contentName: session.audioContentId,
+          promptName: session.stream.promptName,
+          contentName: session.stream.audioContentId,
         },
       },
     });
@@ -914,12 +1248,12 @@ export class S2SBidirectionalStreamClient {
 
   public async sendPromptEnd(sessionId: string): Promise<void> {
     const session = this.activeSessions.get(sessionId);
-    if (!session || !session.isPromptStartSent) return;
+    if (!session || !session.stream.isPromptStartSent) return;
 
-    await this.addEventToSessionQueue(sessionId, {
+    this.addEventToSessionQueue(sessionId, {
       event: {
         promptEnd: {
-          promptName: session.promptName,
+          promptName: session.stream.promptName,
         },
       },
     });
@@ -932,7 +1266,8 @@ export class S2SBidirectionalStreamClient {
     const session = this.activeSessions.get(sessionId);
     if (!session) return;
 
-    await this.addEventToSessionQueue(sessionId, {
+    this.stopRenewalMonitor(session);
+    this.addEventToSessionQueue(sessionId, {
       event: {
         sessionEnd: {},
       },
@@ -943,8 +1278,7 @@ export class S2SBidirectionalStreamClient {
 
     // Now it's safe to clean up
     session.isActive = false;
-    session.closeSignal.next();
-    session.closeSignal.complete();
+    this.closeStream(session.stream);
     this.activeSessions.delete(sessionId);
     this.sessionLastActivity.delete(sessionId);
     logger.debug(
@@ -1016,7 +1350,9 @@ export class S2SBidirectionalStreamClient {
       // Ensure cleanup happens even if there's an error
       const session = this.activeSessions.get(sessionId);
       if (session) {
+        this.stopRenewalMonitor(session);
         session.isActive = false;
+        this.closeStream(session.stream);
         this.activeSessions.delete(sessionId);
         this.sessionLastActivity.delete(sessionId);
       }
@@ -1026,7 +1362,6 @@ export class S2SBidirectionalStreamClient {
     }
   }
 
-  // Same for forceCloseSession:
   public forceCloseSession(sessionId: string): void {
     if (
       this.sessionCleanupInProgress.has(sessionId) ||
@@ -1044,9 +1379,9 @@ export class S2SBidirectionalStreamClient {
       logger.log(`Force closing session ${sessionId}`);
 
       // Immediately mark as inactive and clean up resources
+      this.stopRenewalMonitor(session);
       session.isActive = false;
-      session.closeSignal.next();
-      session.closeSignal.complete();
+      this.closeStream(session.stream);
       this.activeSessions.delete(sessionId);
       this.sessionLastActivity.delete(sessionId);
 
@@ -1055,4 +1390,26 @@ export class S2SBidirectionalStreamClient {
       this.sessionCleanupInProgress.delete(sessionId);
     }
   }
+}
+
+// Nova Sonic marks the transcript of an interrupted response with this payload
+function isInterruptionMarker(content: string): boolean {
+  if (!content?.trimStart().startsWith("{")) return false;
+  try {
+    return JSON.parse(content)?.interrupted === true;
+  } catch {
+    return false;
+  }
+}
+
+// 16-bit little-endian mono PCM is treated as speech above an RMS threshold
+function isSpeech(audio: Buffer): boolean {
+  const samples = Math.floor(audio.length / 2);
+  if (samples === 0) return false;
+  let sum = 0;
+  for (let i = 0; i < samples; i++) {
+    const s = audio.readInt16LE(i * 2) / 32768;
+    sum += s * s;
+  }
+  return Math.sqrt(sum / samples) > SessionRenewalConfiguration.speechRmsThreshold;
 }

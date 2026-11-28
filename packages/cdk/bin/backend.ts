@@ -11,6 +11,15 @@ const env = {
 };
 
 console.log(env);
+
+// Regions where Amazon Nova 2.5 Sonic is available
+const supportedRegions = ["us-east-1", "us-west-2", "eu-north-1", "ap-northeast-1"];
+if (env.region && !supportedRegions.includes(env.region)) {
+  throw new Error(
+    `Region ${env.region} does not support Amazon Nova 2.5 Sonic. Set AWS_REGION to one of: ${supportedRegions.join(", ")}`
+  );
+}
+
 const app = new cdk.App();
 
 cdk.Aspects.of(app).add(new AwsSolutionsChecks({ verbose: true }));

@@ -7,7 +7,7 @@ export class LatestNewsTool implements Tool {
   public description =
     "latestNewsTool can be used to provide real-time news updates.";
   public answerInstructions =
-    'Given the latest news items, summarize the titles and descriptions around the main topics. Start with a "In the news today, they talks about"';
+    'Summarize the main topics of these news items in a few short spoken sentences, starting with "In the news today".';
 
   async run(_params: object): Promise<unknown> {
     const params = _params as { url: string };
