@@ -238,6 +238,13 @@ export const useSocketStore = create<SocketState>((set, get) => ({
       }
     });
 
+    _socket.on("streamRenewed", (data) => {
+      console.log("Stream renewed:", data);
+      if (useConfigStore.getState().debug) {
+        useDebugStore.getState().addEvent("SYSTEM", "Stream renewed", data.reason);
+      }
+    });
+
     _socket.on("streamComplete", () => {
       if (useAudioStore.getState().isStreaming) {
         // Update the isStreaming state directly since stopStreaming is now in Controls

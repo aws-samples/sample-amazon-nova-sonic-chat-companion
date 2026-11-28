@@ -123,3 +123,23 @@ test("one activity color is shared by every particle and glow pass", () => {
   );
   renderer.dispose();
 });
+
+test("off mode draws only dull particle cores, never bloom or audio spikes", () => {
+  const { canvas, calls } = mockCanvas();
+  const renderer = createVoiceOrbRenderer(canvas);
+  renderer.draw(5, 1, true, [1, 0.72, 0.12], false);
+  assert.equal(calls.filter((c) => c[0] === "drawArrays").length, 1);
+  assert.deepEqual(
+    calls.filter((c) => c[0] === "uniform1f" && c[1] === "u_glowPass"),
+    [["uniform1f", "u_glowPass", 0]],
+  );
+  assert.ok(
+    calls.some(
+      (c) => c[0] === "uniform1f" && c[1] === "u_emission" && c[2] === 0,
+    ),
+  );
+  assert.ok(
+    calls.some((c) => c[0] === "uniform1f" && c[1] === "u_level" && c[2] === 0),
+  );
+  renderer.dispose();
+});

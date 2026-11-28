@@ -15,6 +15,7 @@ interface VoiceOrbProps {
   isPlaying: boolean;
   className?: string;
   style?: CSSProperties;
+  decorative?: boolean;
 }
 
 /** A Retina-resolution volume of softly drifting, emissive particles. */
@@ -25,6 +26,7 @@ export default function VoiceOrb({
   isPlaying,
   className,
   style,
+  decorative = false,
 }: VoiceOrbProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -105,7 +107,9 @@ export default function VoiceOrb({
         color[channel] += (targetColor[channel] - color[channel]) * colorBlend;
       }
       if (containerRef.current) {
-        containerRef.current.dataset.voiceState = activity;
+        containerRef.current.dataset.voiceState = audio.isPlaying
+          ? activity
+          : "off";
         containerRef.current.style.setProperty(
           "--orb-glow",
           color.map((c) => Math.round(c * 255)).join(" "),
@@ -113,11 +117,19 @@ export default function VoiceOrb({
       }
       const visibleLevel = reducedMotion ? level * 0.12 : level;
       if (auraRef.current) {
-        auraRef.current.style.opacity = String(0.75 + visibleLevel * 0.25);
+        auraRef.current.style.opacity = audio.isPlaying
+          ? String(0.75 + visibleLevel * 0.25)
+          : "0";
         auraRef.current.style.transform = `scale(${1 + visibleLevel * 0.3})`;
       }
       if (!reducedMotion) time += delta * (0.55 + level * 0.6);
-      renderer.draw(time, visibleLevel, !reducedMotion, color);
+      renderer.draw(
+        time,
+        audio.isPlaying ? visibleLevel : 0,
+        !reducedMotion,
+        color,
+        audio.isPlaying,
+      );
       frame = requestAnimationFrame(draw);
     };
     const restart = () => {
@@ -164,7 +176,8 @@ export default function VoiceOrb({
   return (
     <div
       ref={containerRef}
-      data-voice-state="idle"
+      data-voice-state={isPlaying ? "idle" : "off"}
+      data-emissive={isPlaying}
       className={`voice-orb ${className ?? ""}`}
       style={
         {
@@ -173,8 +186,13 @@ export default function VoiceOrb({
           position: "relative",
         } as CSSProperties
       }
-      role="img"
-      aria-label="Voice orb — gently breathing when quiet, reacting to speech when audio is active"
+      role={decorative ? undefined : "img"}
+      aria-hidden={decorative ? true : undefined}
+      aria-label={
+        decorative
+          ? undefined
+          : "Voice orb — gently breathing when quiet, reacting to speech when audio is active"
+      }
     >
       <div ref={auraRef} className="voice-orb__aura" aria-hidden="true" />
       <canvas
@@ -193,7 +211,9 @@ export default function VoiceOrb({
             background:
               "radial-gradient(circle at 1px 1px, rgb(var(--orb-glow)) 0.7px, transparent 1.3px)",
             backgroundSize: "6px 6px",
-            filter: "drop-shadow(0 0 5px rgb(var(--orb-glow) / 0.7))",
+            filter: isPlaying
+              ? "drop-shadow(0 0 5px rgb(var(--orb-glow) / 0.7))"
+              : "grayscale(1) brightness(0.45)",
             maskImage: "radial-gradient(circle, black 20%, transparent 72%)",
             WebkitMaskImage:
               "radial-gradient(circle, black 20%, transparent 72%)",

@@ -218,6 +218,15 @@
   isolation: isolate;
 }
 
+.voice-orb[data-emissive="false"] .voice-orb__aura {
+  display: none;
+}
+
+.orb-control .voice-orb {
+  /* Keep the particle cloud legible at button scale without enlarging the footer. */
+  transform: scale(1.25);
+}
+
 .voice-orb__aura {
   position: absolute;
   inset: 0;

@@ -1,5 +1,4 @@
 import { useEffect, useState, useRef } from "react";
-import VoiceOrb from "@/components/VoiceOrb";
 import OrganicBackground from "@/components/OrganicBackground";
 import { Controls } from "@/components/Controls";
 import { ErrorToast } from "@/components/ErrorToast";
@@ -19,13 +18,7 @@ import { useAuthStore } from "./store/authStore";
 import { useErrorStore } from "./store/errorStore";
 
 function App() {
-  const {
-    cleanUpAudio,
-    analyser,
-    microphoneAnalyser,
-    assistantAnalyser,
-    isStreaming,
-  } = useAudioStore();
+  const { cleanUpAudio, isStreaming } = useAudioStore();
   const { initSocket, cleanUpSocket } = useSocketStore();
   const { lastMessage, history } = useChatStore();
   const { isChatVisible, showChat, hideChat } = useSidebarStore();
@@ -178,19 +171,9 @@ function App() {
           isChatVisible ? "translate-x-[-90%]" : "translate-x-0"
         }`}
       >
-        {/* <StatusBar /> */}
-        <div className="flex shrink-0 items-center justify-center h-[min(44vh,24rem)] pt-4">
-          <VoiceOrb
-            className="h-full aspect-square max-w-full"
-            isPlaying={isStreaming}
-            analyser={analyser ?? undefined}
-            microphoneAnalyser={microphoneAnalyser ?? undefined}
-            assistantAnalyser={assistantAnalyser ?? undefined}
-          />
-        </div>
         <div
           ref={transcriptRef}
-          className="live-transcript flex-1 min-h-0 w-full max-w-2xl self-center overflow-y-auto overscroll-contain px-3 sm:px-6"
+          className="live-transcript flex-1 min-h-0 w-full overflow-y-auto overscroll-contain px-3 sm:px-6"
           role="log"
           aria-label="Live transcript"
           aria-live="polite"

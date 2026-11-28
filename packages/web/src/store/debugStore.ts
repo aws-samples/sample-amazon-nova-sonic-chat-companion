@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 export interface SonicEvent {
   timeStamp: number;
-  role: "USER" | "ASSISTANT";
+  role: "USER" | "ASSISTANT" | "SYSTEM";
   stopReason?: string;
   type: string;
   count: number;
@@ -11,7 +11,7 @@ export interface SonicEvent {
 interface DebugEventsState {
   events: SonicEvent[];
   addEvent: (
-    role: "USER" | "ASSISTANT",
+    role: "USER" | "ASSISTANT" | "SYSTEM",
     type: string,
     stopReason?: string
   ) => void;

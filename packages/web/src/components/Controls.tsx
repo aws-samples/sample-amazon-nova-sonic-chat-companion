@@ -1,6 +1,8 @@
 import { Button } from "@/components/ui/button";
 import { useAudioStore } from "@/store/audioStore";
-import { Mic, MicOff, Settings, Zap, ZapOff } from "lucide-react";
+import { Settings, Zap, ZapOff } from "lucide-react";
+import { useRef, useState } from "react";
+import VoiceOrb from "@/components/VoiceOrb";
 import { useSocketStore } from "@/store/socketStore";
 import { useConfigStore } from "@/store/configStore";
 import { useChatStore } from "@/store/chatStore";
@@ -14,6 +16,9 @@ interface ControlsProps {
 export function Controls({ onConfig }: ControlsProps) {
   const {
     isStreaming,
+    analyser,
+    microphoneAnalyser,
+    assistantAnalyser,
     //audioPlayer,
     sessionInitialized,
     setSessionInitialized,
@@ -30,6 +35,8 @@ export function Controls({ onConfig }: ControlsProps) {
     history,
   } = useChatStore();
   const { systemPrompt, voiceId } = useConfigStore();
+  const [isToggling, setIsToggling] = useState(false);
+  const togglePendingRef = useRef(false);
 
   const togglePanel = () => {
     onConfig?.(true);
@@ -53,7 +60,7 @@ export function Controls({ onConfig }: ControlsProps) {
         .getState()
         .addError(
           `Failed to initialize session: ${error.message || "Unknown error"}`,
-          "error"
+          "error",
         );
     }
   };
@@ -63,6 +70,9 @@ export function Controls({ onConfig }: ControlsProps) {
     try {
       // First, make sure the session is initialized
       await initAudio(false);
+      // initAudio reports permission/setup errors itself. Do not start a session
+      // or illuminate the orb when no microphone was actually initialized.
+      if (!useAudioStore.getState().audioProcessor) return;
       console.log("Mic requested");
       await initializeSession();
 
@@ -100,7 +110,7 @@ export function Controls({ onConfig }: ControlsProps) {
         .getState()
         .addError(
           `Error starting recording: ${error.message || "Unknown error"}`,
-          "error"
+          "error",
         );
     }
   };
@@ -116,8 +126,9 @@ export function Controls({ onConfig }: ControlsProps) {
     // if (audioPlayer) {
     //   audioPlayer.stop();
     // }
-    useAudioStore.getState().mediaRecoder?.stop();
-    cleanUpAudio();
+    const recorder = useAudioStore.getState().mediaRecoder;
+    if (recorder?.state === "recording") recorder.stop();
+    await cleanUpAudio();
     // Tell server to finalize processing
     emitEvent("stopAudio");
 
@@ -132,9 +143,29 @@ export function Controls({ onConfig }: ControlsProps) {
     await initSocket();
   };
 
+  const toggleStreaming = async () => {
+    if (togglePendingRef.current) return;
+    togglePendingRef.current = true;
+    setIsToggling(true);
+    try {
+      if (isStreaming) await stopStreaming();
+      else await startStreaming();
+    } catch (error) {
+      useErrorStore
+        .getState()
+        .addError(
+          `Could not update the conversation: ${error instanceof Error ? error.message : "Unknown error"}`,
+          "error",
+        );
+    } finally {
+      togglePendingRef.current = false;
+      setIsToggling(false);
+    }
+  };
+
   return (
     <div
-      className="relative shrink-0 pt-4 bg-transparent flex items-center justify-center gap-4 z-10"
+      className="relative shrink-0 pt-2 bg-transparent flex items-center justify-center gap-4 z-10"
       role="group"
       aria-label="Voice controls"
     >
@@ -149,31 +180,31 @@ export function Controls({ onConfig }: ControlsProps) {
           </div>
         )}
       </div>
-      <Button
-        variant={isStreaming ? "destructive" : "default"}
-        onClick={isStreaming ? stopStreaming : startStreaming}
-        disabled={!isConnected}
+      <button
+        type="button"
+        onClick={toggleStreaming}
+        disabled={isToggling || (!isConnected && !isStreaming)}
         aria-label={isStreaming ? "Stop conversation" : "Start conversation"}
-        onMouseDown={(e) => {
-          e.preventDefault();
-          console.log("MouseDown");
-        }}
-        onTouchStart={(e) => {
-          e.preventDefault();
-          console.log("TouchStart");
-        }}
-        className="flex items-center p-0 w-12 h-12 rounded-full shadow-sm hover:shadow transition-all"
+        aria-pressed={isStreaming}
+        aria-busy={isToggling}
+        title={
+          isToggling
+            ? "Updating conversation…"
+            : isStreaming
+              ? "Stop conversation"
+              : "Start conversation"
+        }
+        className="orb-control relative w-28 h-28 rounded-full border-0 bg-transparent p-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed"
       >
-        {isStreaming ? (
-          <>
-            <MicOff className="h-6 w-6" />
-          </>
-        ) : (
-          <>
-            <Mic className="h-6 w-6" />
-          </>
-        )}
-      </Button>
+        <VoiceOrb
+          className="w-full h-full pointer-events-none"
+          isPlaying={isStreaming}
+          analyser={analyser ?? undefined}
+          microphoneAnalyser={microphoneAnalyser ?? undefined}
+          assistantAnalyser={assistantAnalyser ?? undefined}
+          decorative
+        />
+      </button>
 
       <div className="flex flex-1 justify-end">
         <Button

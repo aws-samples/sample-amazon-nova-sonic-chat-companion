@@ -72,6 +72,7 @@ void main() {
 const fragmentSource = `
 precision mediump float;
 uniform lowp float u_glowPass;
+uniform lowp float u_emission;
 uniform highp float u_level;
 varying float v_alpha;
 varying vec3 v_color;
@@ -88,7 +89,10 @@ void main() {
     float alpha = (1.0 - smoothstep(0.72, 1.0, distance)) * min(1.0, v_alpha * 1.5 + 0.15);
     if (alpha < 0.01) discard;
     float hotCore = 1.0 - smoothstep(0.0, 0.40, distance);
-    vec3 color = mix(v_color, vec3(1.0, 0.98, 0.94), hotCore * 0.85);
+    vec3 color = u_emission > 0.5
+      ? mix(v_color, vec3(1.0, 0.98, 0.94), hotCore * 0.85)
+      : vec3(0.42);
+    alpha *= mix(0.65, 1.0, u_emission);
     gl_FragColor = vec4(color * alpha, alpha);
   }
 }
@@ -101,6 +105,7 @@ export interface VoiceOrbRenderer {
     level: number,
     motion: boolean,
     color?: OrbColor,
+    emission?: boolean,
   ) => void;
   dispose: () => void;
 }
@@ -173,6 +178,7 @@ export function createVoiceOrbRenderer(
     const levelUniform = gl.getUniformLocation(program, "u_level");
     const motionUniform = gl.getUniformLocation(program, "u_motion");
     const glowPass = gl.getUniformLocation(program, "u_glowPass");
+    const emissionUniform = gl.getUniformLocation(program, "u_emission");
     const colorUniform = gl.getUniformLocation(program, "u_color");
     const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     const maxSize = Math.min(
@@ -193,17 +199,26 @@ export function createVoiceOrbRenderer(
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.uniform2f(resolution, canvas.width, canvas.height);
       },
-      draw(time, level, motion, color = VOICE_ORB_COLORS.idle) {
+      draw(
+        time,
+        level,
+        motion,
+        color = VOICE_ORB_COLORS.idle,
+        emission = true,
+      ) {
         gl.uniform1f(timeUniform, time);
-        gl.uniform1f(levelUniform, level);
+        gl.uniform1f(levelUniform, emission ? level : 0);
         gl.uniform1f(motionUniform, motion ? 1 : 0);
         gl.uniform3f(colorUniform, color[0], color[1], color[2]);
+        gl.uniform1f(emissionUniform, emission ? 1 : 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        gl.uniform1f(glowPass, 2);
-        gl.drawArrays(gl.POINTS, 0, particles.length / 4);
-        gl.uniform1f(glowPass, 1);
-        gl.drawArrays(gl.POINTS, 0, particles.length / 4);
+        if (emission) {
+          gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.uniform1f(glowPass, 2);
+          gl.drawArrays(gl.POINTS, 0, particles.length / 4);
+          gl.uniform1f(glowPass, 1);
+          gl.drawArrays(gl.POINTS, 0, particles.length / 4);
+        }
         gl.uniform1f(glowPass, 0);
         gl.blendFuncSeparate(
           gl.ONE,
