@@ -43,5 +43,3 @@ pnpm-debug.log*
 
 recordings
 cdk.out
-
-.build

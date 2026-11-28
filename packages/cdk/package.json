@@ -21,7 +21,6 @@
     "typescript": "~4.9.5"
   },
   "dependencies": {
-    "@aws-cdk/aws-bedrock-agentcore-alpha": "2.231.0-alpha.0",
     "@nova-s2s/api": "workspace:*",
     "aws-cdk-lib": "2.231.0",
     "cdk": "^2.1029.1",
