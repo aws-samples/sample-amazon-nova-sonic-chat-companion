@@ -11,7 +11,10 @@ export class WeatherTool implements Tool {
     "Give further details such as humidity when the user asks for them or when conditions are extreme.";
   description =
     "getWeatherTool is a tool for getting current weather for a location from OpenWeather API";
-  private apiKey: string = process.env.OPENWEATHER_API_KEY || "";
+  // Read on each call: on AgentCore the key is loaded after the server starts.
+  private get apiKey(): string {
+    return process.env.OPENWEATHER_API_KEY || "";
+  }
   private baseUrl: string = "https://api.openweathermap.org/data/2.5";
 
   public async run(input: object): Promise<object> {

@@ -66,7 +66,13 @@ public struct SonicChatRootView: View {
         }
         .sheet(isPresented: $showSignIn) {
             if let server = conversation.serverURL {
-                SignInView(server: server) { cookies in conversation.completeSignIn(cookies: cookies) }
+                if let config = conversation.agentCore {
+                    CognitoSignInView(config: config, server: server) { tokens in
+                        conversation.completeSignIn(tokens: tokens)
+                    }
+                } else {
+                    SignInView(server: server) { cookies in conversation.completeSignIn(cookies: cookies) }
+                }
             }
         }
         .onChange(of: conversation.chat.history.isEmpty) { _, empty in
@@ -121,7 +127,7 @@ private struct TopBar: View {
             Spacer()
             if !conversation.chat.history.isEmpty {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.3)) { conversation.chat.clearHistory() }
+                    Task { await conversation.newConversation() }
                 } label: {
                     Label("New conversation", systemImage: "square.and.pencil")
                         .font(.subheadline.weight(.medium))

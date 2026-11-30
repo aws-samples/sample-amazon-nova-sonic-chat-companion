@@ -15,6 +15,45 @@ The server uses Socket.IO for WebSocket communication on the default port 3000 (
 const socket = io("http://localhost:3000");
 ```
 
+### Connecting through Amazon Bedrock AgentCore Runtime
+
+When the server runs on AgentCore Runtime (`SonicAgentCoreStack`), the events below are the same, but clients connect to the runtime's WebSocket endpoint with a Cognito access token:
+
+```javascript
+const socket = io(`wss://bedrock-agentcore.${region}.amazonaws.com`, {
+  path: `/runtimes/${encodeURIComponent(runtimeArn)}/ws`,
+  addTrailingSlash: false, // the runtime rejects /ws/
+  transports: ["websocket"],
+  query: {
+    "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": crypto.randomUUID(), // one runtime session per conversation
+    qualifier: "DEFAULT",
+  },
+  // Browsers: the token travels as a subprotocol. Other clients can send `Authorization: Bearer <token>` instead.
+  protocols: [`base64UrlBearerAuthorization.${base64url(accessToken)}`, "base64UrlBearerAuthorization"],
+});
+```
+
+Frames are limited to 64 KB, so the server may split one `audioOutput` into several consecutive events. It also truncates long strings in other events that exceed the limit.
+
+On AgentCore, a connection is one chat:
+- Each `sessionStart` … `stopAudio` cycle on the same connection is one conversation, and the connection stays open between them.
+- The server remembers the chat and gives it to each new conversation as history. It ignores the client's `history` event while it has a remembered chat.
+- To start a new chat, connect with a new runtime session ID. See [docs/agentcore-runtime-v2.md](docs/agentcore-runtime-v2.md).
+
+#### Client Event: `clientMetrics`
+
+Optional. Sent once the connection is usable, to report how long it took. The server logs it, and on AgentCore publishes it to CloudWatch.
+
+```javascript
+socket.emit("clientMetrics", {
+  client: "web",          // or "ios", "macos"
+  connection: "new",      // "new" or "reconnect"
+  webSocketOpenMs: 2263,  // until HTTP 101
+  handshakeMs: 2479,      // until the Engine.IO open packet
+  connectMs: 2677,        // until the Socket.IO connection is usable
+});
+```
+
 ### Connection Events
 
 #### `connection`

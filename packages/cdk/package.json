@@ -18,7 +18,8 @@
     "jest": "^29.5.0",
     "ts-jest": "^29.0.5",
     "ts-node": "^10.9.1",
-    "typescript": "^5.4.5"
+    "typescript": "^5.4.5",
+    "esbuild": "^0.28.2"
   },
   "dependencies": {
     "@nova-s2s/api": "workspace:*",

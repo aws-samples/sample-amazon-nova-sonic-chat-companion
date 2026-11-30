@@ -6,14 +6,56 @@ import { useErrorStore } from "./errorStore";
 import { useConfigStore } from "./configStore";
 import { useDebugStore } from "./debugStore";
 import { useAuthStore } from "./authStore";
+import { agentCoreSocketTarget, loadBackendConfig } from "@/lib/backendConfig";
+import { bearerSubprotocols, beginLogin, getAccessToken } from "@/lib/cognitoAuth";
+import { trackConnectionTiming } from "@/lib/connectionTiming";
+
+/** Bumped on every init/cleanup so a slow init can't install a stale socket. */
+let socketGeneration = 0;
+let disposeSocket: (() => void) | undefined;
+
+/**
+ * Opens the Socket.IO connection. The events are the same for both backends;
+ * only the address and authentication differ.
+ */
+async function openSocket(): Promise<{ socket: Socket; dispose: () => void }> {
+  const cfg = await loadBackendConfig();
+  if (cfg.mode !== "agentcore") {
+    return { socket: io({ transports: ["websocket"] }), dispose: () => {} };
+  }
+
+  const token = await getAccessToken(cfg.cognito);
+  if (!token) return beginLogin(cfg.cognito);
+  const { url, path } = agentCoreSocketTarget(cfg);
+  const socket = io(url, {
+    path,
+    // AgentCore rejects /ws/ with a trailing slash.
+    addTrailingSlash: false,
+    transports: ["websocket"],
+    query: {
+      // One runtime session per conversation; reconnects return to the same session.
+      "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": crypto.randomUUID(),
+      qualifier: cfg.qualifier ?? "DEFAULT",
+    },
+    // Browsers can't set headers on a WebSocket; AgentCore reads the token from the subprotocol.
+    protocols: bearerSubprotocols(token),
+  });
+  // Reconnects reuse these options, so keep the token in them fresh.
+  const timer = setInterval(async () => {
+    const fresh = await getAccessToken(cfg.cognito);
+    if (fresh) socket.io.opts.protocols = bearerSubprotocols(fresh);
+  }, 60_000);
+  return { socket, dispose: () => clearInterval(timer) };
+}
 
 interface SocketState {
   socket: Socket | null;
   isConnected: boolean;
   // Actions
-  initSocket: () => void;
+  initSocket: () => Promise<void>;
   emitEvent: (event: string, data?: any) => void;
   cleanUpSocket: () => void;
+  newConversation: () => Promise<void>;
   contentTracks: Map<string, string>;
 }
 
@@ -22,11 +64,39 @@ export const useSocketStore = create<SocketState>((set, get) => ({
   contentTracks: new Map(),
   isConnected: false,
 
-  initSocket: () => {
+  initSocket: async () => {
     console.log("Initializing socket");
-    // Initialize socket.io connection
-    const _socket = io({
-      transports: ["websocket"],
+    const generation = ++socketGeneration;
+    let opened: Awaited<ReturnType<typeof openSocket>>;
+    try {
+      opened = await openSocket();
+    } catch (error: any) {
+      useErrorStore
+        .getState()
+        .addError(`Socket connection error: ${error?.message ?? error}`, "error");
+      return;
+    }
+    if (generation !== socketGeneration) {
+      // cleanUpSocket ran while we were connecting.
+      opened.dispose();
+      opened.socket.close();
+      return;
+    }
+    disposeSocket = opened.dispose;
+    const _socket = opened.socket;
+    // Start-up metrics: shown in the debug panel and reported to the server.
+    trackConnectionTiming(_socket, (timing) => {
+      console.info("Connection timing (ms):", timing);
+      if (useConfigStore.getState().debug) {
+        useDebugStore
+          .getState()
+          .addEvent(
+            "SYSTEM",
+            timing.connection === "new" ? "Session connected" : "Reconnected",
+            `${timing.connectMs} ms (ws ${timing.webSocketOpenMs ?? "?"} · handshake ${timing.handshakeMs ?? "?"})`
+          );
+      }
+      _socket.emit("clientMetrics", { client: "web", ...timing });
     });
     // Set up socket event listeners
     _socket.on("connect", () => {
@@ -278,8 +348,31 @@ export const useSocketStore = create<SocketState>((set, get) => ({
         .addError("Socket not initialized. Please refresh the page.", "error");
     }
   },
+  // Starts over: ends any conversation, drops queued audio, clears the chat and opens a
+  // new connection (on AgentCore, a new runtime session), so nothing from the old chat
+  // can arrive or be remembered.
+  newConversation: async () => {
+    const audio = useAudioStore.getState();
+    if (audio.isStreaming) {
+      const recorder = audio.mediaRecoder;
+      if (recorder?.state === "recording") recorder.stop();
+      get().emitEvent("stopAudio");
+      await audio.cleanUpAudio();
+    }
+    useAudioStore.setState({ isStreaming: false, sessionInitialized: false });
+    useAudioStore.getState().bargeIn();
+    useAudioStore.getState().resetAudioBlob();
+    useChatStore.getState().clearHistory();
+    get().contentTracks.clear();
+    await get().cleanUpSocket();
+    await get().initSocket();
+  },
+
   cleanUpSocket: async () => {
     console.log("Cleaning up socket");
+    socketGeneration++;
+    disposeSocket?.();
+    disposeSocket = undefined;
     const { socket } = get();
     if (socket)
       if (socket.connected) {

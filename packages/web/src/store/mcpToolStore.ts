@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { apiFetch } from "@/lib/apiFetch";
 
 // Types
 interface MCPTool {
@@ -49,7 +50,7 @@ export const useMCPToolStore = create<MCPToolStore>((set, get) => ({
   fetchTools: async () => {
     set({ loading: true, error: null });
     try {
-      const response = await fetch(`/api/mcp/tools`);
+      const response = await apiFetch(`/api/mcp/tools`);
       if (!response.ok) throw new Error("Failed to fetch tools");
       const tools = await response.json();
       set({ tools, loading: false });
@@ -65,7 +66,7 @@ export const useMCPToolStore = create<MCPToolStore>((set, get) => ({
   createTool: async (tool: MCPToolRequest) => {
     set({ loading: true, error: null });
     try {
-      const response = await fetch(`/api/mcp/tools`, {
+      const response = await apiFetch(`/api/mcp/tools`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(tool),
@@ -86,7 +87,7 @@ export const useMCPToolStore = create<MCPToolStore>((set, get) => ({
   updateTool: async (id: string, updates: Partial<MCPToolRequest>) => {
     set({ loading: true, error: null });
     try {
-      const response = await fetch(`/api/mcp/tools/${id}`, {
+      const response = await apiFetch(`/api/mcp/tools/${id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updates),
@@ -107,7 +108,7 @@ export const useMCPToolStore = create<MCPToolStore>((set, get) => ({
   deleteTool: async (id: string) => {
     set({ loading: true, error: null });
     try {
-      const response = await fetch(`/api/mcp/tools/${id}`, {
+      const response = await apiFetch(`/api/mcp/tools/${id}`, {
         method: "DELETE",
       });
       if (!response.ok) throw new Error("Failed to delete tool");
@@ -125,7 +126,7 @@ export const useMCPToolStore = create<MCPToolStore>((set, get) => ({
   // Test tool connection
   testTool: async (id: string) => {
     try {
-      const response = await fetch(`/api/mcp/tools/${id}/test`, {
+      const response = await apiFetch(`/api/mcp/tools/${id}/test`, {
         method: "POST",
       });
       const result = await response.json();

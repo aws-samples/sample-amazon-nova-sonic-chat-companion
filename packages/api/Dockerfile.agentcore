@@ -1,0 +1,26 @@
+# Image for Amazon Bedrock AgentCore Runtime (platform V2, linux/arm64, port 8080, /ws + /ping).
+FROM public.ecr.aws/docker/library/node:22-slim AS build
+WORKDIR /opt/app
+COPY package.json tsconfig.json ./
+RUN npm install --no-audit --no-fund
+COPY src src
+RUN npx tsc -p .
+
+# Runtime V2 restores every session from one memory snapshot. Amazon Linux 2023's Node.js
+# uses the system OpenSSL, and the snapshot-safe OpenSSL reseeds its random generator after
+# each restore, so TLS keys and random IDs differ between sessions.
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+RUN dnf swap -y openssl-libs openssl-snapsafe-libs \
+    && dnf install -y nodejs22 nodejs22-npm shadow-utils \
+    && dnf clean all \
+    && useradd --system --create-home --uid 1000 node
+WORKDIR /opt/app
+ENV NODE_ENV=production PROD=1 AGENTCORE_RUNTIME=1 HOST=0.0.0.0 PORT=8080
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY --from=build /opt/app/dist dist
+# The server creates recordings/ at startup (recording stays off unless ENABLE_RECORDING is set).
+RUN mkdir recordings && chown node:node recordings
+USER node
+EXPOSE 8080
+CMD ["node", "dist/bootstrap.js"]

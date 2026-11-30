@@ -2,7 +2,7 @@ import { Tool } from "./toolBase";
 import { MCPConfigService } from "../services/mcpConfigService";
 import { MCPOAuthService } from "../services/mcpOAuthService";
 import * as _logger from "../utils/logger";
-import { randomUUID } from "node:crypto";
+import { newId } from "../utils/ids";
 
 const logger = process.env.PROD ? _logger : console;
 
@@ -57,7 +57,7 @@ export class MCPTool implements Tool {
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: randomUUID(),
+          id: newId(),
           method: "tools/call",
           params: {
             name: this.name,

@@ -61,6 +61,11 @@ site's own Cognito login in a web view. After you sign in, the app keeps the loa
 session cookie in the Keychain and sends it with the Socket.IO handshake. When the session
 expires (7 days), the app asks you to sign in again. You can sign out in Configuration › Server.
 
+When the server is an AgentCore deployment (`SonicAgentCoreStack`), the app finds its
+`/config.json` and signs in with the user pool's Cognito managed login instead. It keeps the
+Cognito tokens in the Keychain, refreshes them automatically, and connects straight to the
+AgentCore Runtime WebSocket endpoint with an `Authorization` header.
+
 On a phone, a local development server must be reachable from the phone, so the deployed
 stack is the simpler target.
 

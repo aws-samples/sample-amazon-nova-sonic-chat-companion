@@ -19,12 +19,15 @@ public final class ConversationController {
     /// The server sits behind the deployed site's Cognito login and needs a session.
     public private(set) var signInRequired = false
     public private(set) var isSignedIn = false
+    /// Set when the server is an AgentCore deployment: sign in with Cognito, not the load balancer.
+    public private(set) var agentCore: AgentCoreConfig?
 
     @ObservationIgnored private let socket: SocketIOClient
     @ObservationIgnored private var sessionInitialized = false
     /// `contentId` → role, since `contentEnd` omits the role.
     @ObservationIgnored private var contentRoles: [String: String] = [:]
     @ObservationIgnored private let log = Logger(subsystem: "SonicChat", category: "conversation")
+    @ObservationIgnored private var tokenRefresh: Task<Void, Never>?
 
     public init(
         settings: AppSettings = AppSettings(),
@@ -42,6 +45,7 @@ public final class ConversationController {
         self.socket = socket
 
         socket.onStatusChange = { [weak self] status in self?.socketStatusChanged(status) }
+        socket.onConnected = { [weak self] timing in self?.connectionMeasured(timing) }
         socket.onConnectError = { [weak self] message in
             self?.connectionFailed(message)
         }
@@ -73,6 +77,11 @@ public final class ConversationController {
         let cookies = SessionCookieStore.load(for: host)
         isSignedIn = !cookies.isEmpty
         Task {
+            if let config = await AgentCoreConfig.fetch(from: url) {
+                await connectToAgentCore(config, host: host)
+                return
+            }
+            agentCore = nil
             // Deployed servers redirect to Cognito; ask for a login instead of retrying forever.
             if await ServerProbe.check(url, cookies: cookies) == .signInRequired {
                 requireSignIn()
@@ -81,6 +90,58 @@ public final class ConversationController {
             signInRequired = false
             socket.connect(to: url, headers: HTTPCookie.requestHeaderFields(with: cookies))
         }
+    }
+
+    // MARK: - AgentCore Runtime
+
+    private func connectToAgentCore(_ config: AgentCoreConfig, host: String) async {
+        agentCore = config
+        guard let token = await validAccessToken(config, host: host) else {
+            requireSignIn()
+            return
+        }
+        // A new runtime session (microVM) per conversation.
+        guard let ws = config.websocketURL(sessionId: UUID().uuidString) else {
+            notices.post("Invalid AgentCore configuration")
+            return
+        }
+        signInRequired = false
+        isSignedIn = true
+        socket.connect(websocketURL: ws, headers: ["Authorization": "Bearer \(token)"])
+        startTokenRefresh(config, host: host)
+    }
+
+    /// A valid access token, refreshed when close to expiry; nil means sign in again.
+    private func validAccessToken(_ config: AgentCoreConfig, host: String) async -> String? {
+        guard let tokens = TokenStore.load(for: host) else { return nil }
+        if !tokens.needsRenewal() { return tokens.accessToken }
+        guard let fresh = try? await CognitoAuth.refresh(tokens, config: config) else {
+            TokenStore.clear(for: host)
+            return nil
+        }
+        TokenStore.save(fresh, for: host)
+        return fresh.accessToken
+    }
+
+    /// Keeps the handshake token fresh so automatic reconnects authenticate.
+    private func startTokenRefresh(_ config: AgentCoreConfig, host: String) {
+        tokenRefresh?.cancel()
+        tokenRefresh = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard let self, !Task.isCancelled else { return }
+                if let token = await self.validAccessToken(config, host: host) {
+                    self.socket.updateHeaders(["Authorization": "Bearer \(token)"])
+                }
+            }
+        }
+    }
+
+    /// Stores the Cognito tokens from the login web view and reconnects with them.
+    public func completeSignIn(tokens: OAuthTokens) {
+        guard let host = serverURL?.host() else { return }
+        TokenStore.save(tokens, for: host)
+        connect()
     }
 
     /// Stores the load balancer session from the login web view and reconnects with it.
@@ -92,7 +153,11 @@ public final class ConversationController {
 
     public func signOut() async {
         await stopStreaming()
-        if let host = serverURL?.host() { SessionCookieStore.clear(for: host) }
+        if let host = serverURL?.host() {
+            SessionCookieStore.clear(for: host)
+            TokenStore.clear(for: host)
+        }
+        tokenRefresh?.cancel()
         await SignInView.clearWebSession()
         isSignedIn = false
         socket.disconnect()
@@ -101,7 +166,11 @@ public final class ConversationController {
 
     private func requireSignIn() {
         socket.disconnect()
-        if let host = serverURL?.host() { SessionCookieStore.clear(for: host) }
+        tokenRefresh?.cancel()
+        if let host = serverURL?.host() {
+            SessionCookieStore.clear(for: host)
+            TokenStore.clear(for: host)
+        }
         isSignedIn = false
         signInRequired = true
     }
@@ -109,6 +178,15 @@ public final class ConversationController {
     private func connectionFailed(_ message: String) {
         guard let url = serverURL, let host = url.host() else { return }
         Task {
+            if let config = agentCore {
+                // A rejected token fails the handshake (403); sign in again if it can't be renewed.
+                if await validAccessToken(config, host: host) == nil {
+                    requireSignIn()
+                } else {
+                    notices.post("Socket connection error: \(message)", severity: .warning)
+                }
+                return
+            }
             // An expired session looks like a failed handshake; tell the two apart.
             if await ServerProbe.check(url, cookies: SessionCookieStore.load(for: host)) == .signInRequired {
                 requireSignIn()
@@ -119,6 +197,7 @@ public final class ConversationController {
     }
 
     public func disconnect() {
+        tokenRefresh?.cancel()
         socket.disconnect()
     }
 
@@ -182,7 +261,8 @@ public final class ConversationController {
         socket.emit("sessionStart")
         socket.emit("promptStart", ["voiceId": settings.voice.rawValue])
         socket.emit("systemPrompt", settings.systemPrompt)
-        socket.emit("history", historyPayload())
+        // A new chat has nothing to send; the server may also remember this chat itself.
+        if !chat.history.isEmpty { socket.emit("history", historyPayload()) }
         socket.emit("audioStart")
         sessionInitialized = true
         log.info("Session initialized with voice \(self.settings.voice.rawValue, privacy: .public)")
@@ -201,11 +281,23 @@ public final class ConversationController {
         sessionInitialized = false
         chat.waitingForUserTranscription = false
         chat.waitingForAssistantResponse = false
+        // The connection (and on AgentCore, the runtime session with its chat memory) stays
+        // open, so the next conversation starts right away.
         if notifyServer {
             await socket.emitAndFlush("stopAudio")
-            socket.disconnect()
-            connect()
         }
+    }
+
+    /// Starts over: ends any conversation, drops queued audio, clears the chat and opens a
+    /// new connection (on AgentCore, a new runtime session), so nothing from the old chat
+    /// can arrive or be remembered.
+    public func newConversation() async {
+        await stopStreaming()
+        audio.bargeIn()
+        chat.clearHistory()
+        contentRoles.removeAll()
+        socket.disconnect()
+        connect()
     }
 
     private func historyPayload() -> [[String: Any]] {
@@ -314,6 +406,18 @@ public final class ConversationController {
         } else if type == "AUDIO", isStreaming {
             chat.waitingForUserTranscription = true
         }
+    }
+
+    /// Start-up metrics: logged, shown in the debug overlay and reported to the server.
+    private func connectionMeasured(_ timing: ConnectionTiming) {
+        log.info("Connection timing: \(timing.summary, privacy: .public)")
+        debug(role: "SYSTEM", timing.connection == .new ? "Session connected" : "Reconnected", detail: timing.summary)
+        #if os(iOS)
+        let client = "ios"
+        #else
+        let client = "macos"
+        #endif
+        socket.emit("clientMetrics", timing.payload(client: client))
     }
 
     private func debug(role: String, _ label: String, detail: String? = nil) {

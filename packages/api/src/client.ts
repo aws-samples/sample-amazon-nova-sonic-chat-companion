@@ -10,7 +10,7 @@ import {
 } from "@smithy/node-http-handler";
 import { Provider } from "@smithy/types";
 import { Buffer } from "node:buffer";
-import { randomUUID } from "node:crypto";
+import { newId } from "./utils/ids";
 import { InferenceConfig } from "./types";
 import { Subject } from "rxjs";
 import { take } from "rxjs/operators";
@@ -159,7 +159,7 @@ export class StreamSession {
   }
 }
 
-type HistoryMessage = { role: string; message: string };
+export type HistoryMessage = { role: string; message: string };
 
 // A single InvokeModelWithBidirectionalStream connection. A session owns one
 // current stream and replaces it when the connection approaches its time limit.
@@ -266,7 +266,7 @@ export class S2SBidirectionalStreamClient {
 
   // Create a new streaming session
   public createStreamSession(
-    sessionId: string = randomUUID(),
+    sessionId: string = newId(),
     config?: S2SBidirectionalStreamClientConfig
   ): StreamSession {
     if (this.activeSessions.has(sessionId)) {
@@ -300,8 +300,8 @@ export class S2SBidirectionalStreamClient {
       queue: [],
       queueSignal: new Subject<void>(),
       closeSignal: new Subject<void>(),
-      promptName: randomUUID(),
-      audioContentId: randomUUID(),
+      promptName: newId(),
+      audioContentId: newId(),
       isActive: true,
       isPromptStartSent: false,
       isAudioContentStartSent: false,
@@ -789,6 +789,15 @@ export class S2SBidirectionalStreamClient {
     }
   }
 
+  /**
+   * What has been said in the session so far (the history it started with plus
+   * its transcript), trimmed like the renewal history. Call before closing it.
+   */
+  public getConversationHistory(sessionId: string): HistoryMessage[] | undefined {
+    const session = this.activeSessions.get(sessionId);
+    return session ? this.buildRenewalHistory(session) : undefined;
+  }
+
   // The history replayed into a renewed stream: the history the client sent
   // at the start plus what was said since, trimmed to the most recent turns.
   private buildRenewalHistory(session: SessionData): HistoryMessage[] {
@@ -1016,7 +1025,7 @@ export class S2SBidirectionalStreamClient {
     role: string,
     content: string
   ): void {
-    const contentName = randomUUID();
+    const contentName = newId();
     this.enqueue(stream, {
       event: {
         contentStart: {
@@ -1024,7 +1033,9 @@ export class S2SBidirectionalStreamClient {
           contentName,
           type: "TEXT",
           role,
-          interactive: true,
+          // System prompt and history are context, not live input: with `true`
+          // Nova Sonic treats the text as a new user turn and answers it again.
+          interactive: false,
           textInputConfiguration: textConfig,
         },
       },
@@ -1184,7 +1195,7 @@ export class S2SBidirectionalStreamClient {
       `Sending tool result for session ${sessionId}, tool use ID: ${toolUseId}`
     );
     this.updateSessionActivity(sessionId);
-    const contentId = randomUUID();
+    const contentId = newId();
 
     this.enqueue(stream, {
       event: {

@@ -70,7 +70,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Clear chat history", role: .destructive) {
-                        conversation.chat.clearHistory()
+                        Task { await conversation.newConversation() }
                     }
                     .disabled(conversation.chat.history.isEmpty)
                 }
