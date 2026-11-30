@@ -13,9 +13,13 @@ public final class SocketIOClient {
     public var onStatusChange: ((Status) -> Void)?
     public var onEvent: ((_ name: String, _ arguments: [Any]) -> Void)?
     public var onConnectError: ((String) -> Void)?
+    /// Called on every successful connect with how long it took.
+    public var onConnected: ((ConnectionTiming) -> Void)?
 
     private let session: URLSession
     private var serverURL: URL?
+    /// A full WebSocket URL used as-is, e.g. an AgentCore Runtime `/ws` endpoint.
+    private var websocketURL: URL?
     private var headers: [String: String] = [:]
     private var task: URLSessionWebSocketTask?
     /// Bumped on every new connection so callbacks from stale sockets are ignored.
@@ -25,6 +29,10 @@ public final class SocketIOClient {
     private var reconnectTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var heartbeatDeadline: TimeInterval = 45
+    private var attemptStartedAt = ContinuousClock.now
+    private var attemptKind = ConnectionTiming.Kind.new
+    private var webSocketOpenMs: Int?
+    private var handshakeMs: Int?
     private let log = Logger(subsystem: "SonicChat", category: "socket")
 
     public init(session: URLSession = .shared) {
@@ -34,10 +42,26 @@ public final class SocketIOClient {
     /// - Parameter headers: extra handshake headers, e.g. the load balancer session `Cookie`.
     public func connect(to server: URL, headers: [String: String] = [:]) {
         serverURL = server
+        websocketURL = nil
         self.headers = headers
         wantsConnection = true
         reconnectAttempt = 0
         open()
+    }
+
+    /// Connects to a complete WebSocket URL (no `/socket.io/` path is added).
+    public func connect(websocketURL url: URL, headers: [String: String] = [:]) {
+        serverURL = nil
+        websocketURL = url
+        self.headers = headers
+        wantsConnection = true
+        reconnectAttempt = 0
+        open()
+    }
+
+    /// Replaces the handshake headers used by the next (re)connect, e.g. a refreshed token.
+    public func updateHeaders(_ headers: [String: String]) {
+        self.headers = headers
     }
 
     public func disconnect() {
@@ -75,7 +99,7 @@ public final class SocketIOClient {
     private func open() {
         reconnectTask?.cancel()
         close(code: .goingAway)
-        guard let serverURL, let url = SocketIOProtocol.websocketURL(for: serverURL) else {
+        guard let url = websocketURL ?? serverURL.flatMap(SocketIOProtocol.websocketURL(for:)) else {
             onConnectError?("Invalid server URL")
             status = .disconnected
             return
@@ -87,6 +111,13 @@ public final class SocketIOClient {
         for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 16 * 1024 * 1024
+        attemptStartedAt = .now
+        attemptKind = reconnectAttempt > 0 ? .reconnect : .new
+        webSocketOpenMs = nil
+        handshakeMs = nil
+        task.delegate = WebSocketOpenObserver { [weak self] in
+            Task { @MainActor in self?.markWebSocketOpen(generation: current) }
+        }
         self.task = task
         status = .connecting
         task.resume()
@@ -121,6 +152,7 @@ public final class SocketIOClient {
         guard let packet = SocketIOProtocol.decodeEngine(text) else { return }
         switch packet {
         case let .open(pingInterval, pingTimeout):
+            if handshakeMs == nil { handshakeMs = elapsedMs() }
             heartbeatDeadline = pingInterval + pingTimeout
             armWatchdog(generation: generation)
             task?.send(.string(SocketIOProtocol.connectPacket)) { _ in }
@@ -142,6 +174,8 @@ public final class SocketIOClient {
         case .connect:
             reconnectAttempt = 0
             status = .connected
+            onConnected?(ConnectionTiming(connection: attemptKind, webSocketOpenMs: webSocketOpenMs,
+                                          handshakeMs: handshakeMs, connectMs: elapsedMs()))
         case .disconnect:
             connectionLost(generation: generation, reason: "Server disconnected the socket")
         case .connectError(let message):
@@ -149,6 +183,15 @@ public final class SocketIOClient {
         case let .event(name, arguments):
             onEvent?(name, arguments)
         }
+    }
+
+    private func elapsedMs() -> Int {
+        ConnectionTiming.milliseconds(ContinuousClock.now - attemptStartedAt)
+    }
+
+    private func markWebSocketOpen(generation: Int) {
+        guard self.generation == generation, webSocketOpenMs == nil else { return }
+        webSocketOpenMs = elapsedMs()
     }
 
     /// Treats a missing heartbeat as a dead connection, like the Socket.IO JS client.

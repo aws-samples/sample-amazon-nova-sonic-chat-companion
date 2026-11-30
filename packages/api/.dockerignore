@@ -1,0 +1,9 @@
+node_modules
+dist
+recordings
+.env
+.env.*
+.turbo
+test
+public
+*.log

@@ -27,8 +27,7 @@ export function Controls({ onConfig }: ControlsProps) {
     cleanUpAudio,
   } = useAudioStore();
 
-  const { isConnected, emitEvent, cleanUpSocket, initSocket } =
-    useSocketStore();
+  const { isConnected, emitEvent } = useSocketStore();
   const {
     setWaitingForUserTranscription,
     setWaitingForAssistantResponse,
@@ -49,7 +48,8 @@ export function Controls({ onConfig }: ControlsProps) {
       emitEvent("sessionStart");
       emitEvent("promptStart", { voiceId });
       emitEvent("systemPrompt", systemPrompt);
-      emitEvent("history", history);
+      // A new chat has nothing to send; the server may also remember this chat itself.
+      if (history.length) emitEvent("history", history);
       emitEvent("audioStart");
 
       setSessionInitialized(true);
@@ -137,10 +137,9 @@ export function Controls({ onConfig }: ControlsProps) {
     setWaitingForUserTranscription(false);
     setWaitingForAssistantResponse(false);
 
+    // The connection (and on AgentCore, the runtime session with its chat memory)
+    // stays open, so the next conversation starts right away.
     console.log("Streaming stopped");
-
-    await cleanUpSocket();
-    await initSocket();
   };
 
   const toggleStreaming = async () => {

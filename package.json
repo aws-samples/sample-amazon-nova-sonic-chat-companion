@@ -21,5 +21,10 @@
   "packageManager": "pnpm@10.6.1",
   "dependencies": {
     "@smithy/core": "^3.18.4"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   }
 }

@@ -9,7 +9,9 @@
         "start": "node dist/server.js",
         "cli": "ts-node src/index-cli.ts",
         "dev": "ts-node src/server.ts",
-        "lint": "eslint ."
+        "lint": "eslint .",
+        "start:bootstrap": "node dist/bootstrap.js",
+        "test": "TS_NODE_TRANSPILE_ONLY=1 node --require ts-node/register --test test/*.test.ts"
     },
     "keywords": [],
     "author": "",
@@ -34,12 +36,18 @@
         "ts-node": "^10.9.2",
         "uuid": "^11.1.0",
         "wavefile": "^11.0.0",
-        "xml2js": "^0.6.2"
+        "xml2js": "^0.6.2",
+        "@aws-sdk/client-secrets-manager": "3.932.0",
+        "serverless-http": "^3.2.0",
+        "ws": "^8.18.0",
+        "@aws-sdk/client-cloudwatch": "3.932.0"
     },
     "devDependencies": {
         "@types/aws-lambda": "^8.10.149",
         "@types/xml2js": "^0.4.14",
         "eslint": "^8.57.0",
-        "typescript": "^5.4.5"
+        "typescript": "^5.4.5",
+        "@types/ws": "^8.5.13",
+        "socket.io-client": "^4.8.1"
     }
 }

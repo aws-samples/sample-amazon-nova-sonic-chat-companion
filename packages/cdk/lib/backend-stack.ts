@@ -227,7 +227,8 @@ export class SonicBackendStack extends cdk.Stack {
     //TODO: Allow users to provide their own user pool
     const userPool = new cognito.UserPool(this, "SonicUserPool", {
       featurePlan: cognito.FeaturePlan.ESSENTIALS,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Kept on stack deletion: the AgentCore stack can share this pool.
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
       passwordPolicy: {
         minLength: 8,
         requireDigits: true,

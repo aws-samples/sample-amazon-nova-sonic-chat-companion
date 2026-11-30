@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { loadBackendConfig } from "@/lib/backendConfig";
+import { beginLogin } from "@/lib/cognitoAuth";
 
 interface AuthState {
   // Store token expiration time
@@ -33,9 +35,15 @@ export const useAuthStore = create<AuthState>()(
       clearTokenExpiration: () => set({ tokenExpiresAt: null }),
 
       forceReauthentication: () => {
-        // Force a hard reload to trigger ALB authentication
-        // The no-cache parameter helps bypass browser cache
-        window.location.href = `${window.location.origin}?nocache=${Date.now()}`;
+        void loadBackendConfig().then((cfg) => {
+          if (cfg.mode === "agentcore") {
+            void beginLogin(cfg.cognito);
+            return;
+          }
+          // Force a hard reload to trigger ALB authentication
+          // The no-cache parameter helps bypass browser cache
+          window.location.href = `${window.location.origin}?nocache=${Date.now()}`;
+        });
       },
     }),
     {

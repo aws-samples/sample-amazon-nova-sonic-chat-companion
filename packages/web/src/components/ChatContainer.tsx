@@ -7,11 +7,11 @@ import { Button } from "@/components/ui/button";
 import { Pause, Play, Share, Trash, X } from "lucide-react";
 import { useAudioConfigStore } from "@/store/audioConfigStore";
 import { useAudioStore } from "@/store/audioStore";
+import { useSocketStore } from "@/store/socketStore";
 
 export function ChatContainer() {
   const {
     history,
-    clearHistory,
     waitingForUserTranscription,
     waitingForAssistantResponse,
   } = useChatStore();
@@ -124,8 +124,7 @@ export function ChatContainer() {
               variant={"default"}
               size="lg"
               onClick={() => {
-                clearHistory();
-                useAudioStore.getState().resetAudioBlob();
+                void useSocketStore.getState().newConversation();
               }}
               className="flex items-center gap-2 px-4 text-sm h-8 rounded-full shadow-sm hover:shadow transition-all"
             >

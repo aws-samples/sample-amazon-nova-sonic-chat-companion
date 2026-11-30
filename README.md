@@ -152,9 +152,11 @@ pnpm dev
 - Frontend: http://localhost:5173
 - Backend API: http://localhost:3000
 
+The backend listens on `127.0.0.1` by default. Set `HOST=0.0.0.0` only if another device, such as a phone running the native app, needs to reach it, and only on a network you trust.
+
 The backend provides a `/stats` endpoint which can be used to monitor the correct reception of the audio messages. It returns an array of 60 values, each one representing the number of audioInput messages per second received in the last minute.
 
-Run the web unit tests with `node --test packages/web/test/`.
+Run the unit tests with `pnpm --filter @nova-s2s/web test` and `pnpm --filter @nova-s2s/api test`.
 
 The frontend is a PWA deployable app. On touch screens, you can swipe right to show the current chat history.
 
@@ -367,6 +369,49 @@ BUILDX_NO_DEFAULT_ATTESTATIONS=1 AWS_PROFILE=abc AWS_REGION=us-east-1 DOMAIN_NAM
 ```
 
 NOTE: `BUILDX_NO_DEFAULT_ATTESTATIONS=1` is required on Mac OS with the latest Docker Desktop to enable the correct push of the image to ECR. Other solutions might not need it.
+
+## Deploy on Amazon Bedrock AgentCore Runtime
+
+`SonicAgentCoreStack` runs the same Socket.IO server on [Amazon Bedrock AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agents-tools-runtime.html) instead of ECS. It needs no VPC, load balancer or always-on task. Each chat is one runtime session in its own microVM. The server keeps the chat's history between conversations, and the microVM stops a few minutes after the client leaves.
+
+```
+Browser ──https──▶ CloudFront ─┬─ /*      ─▶ S3: web app + config.json
+                               └─ /api/*  ─▶ API Gateway (Cognito JWT) ─▶ Lambda: /api/mcp routes
+Browser ──wss────▶ bedrock-agentcore…/runtimes/<arn>/ws (Cognito JWT) ─▶ Socket.IO server
+```
+
+The Socket.IO events in [WEBSOCKET_API.md](WEBSOCKET_API.md) and the `/api/mcp` REST routes are unchanged. Only the way a client connects and authenticates is different:
+
+- The web app reads `/config.json` to learn the runtime and Cognito settings. It signs in with Cognito managed login, using the authorization code flow with PKCE. It then connects to the runtime's `/ws` endpoint and sends the access token as a WebSocket subprotocol (`base64UrlBearerAuthorization`), because browsers can't set headers on a WebSocket. `/api/mcp` calls send the token in an `Authorization` header.
+- The native app does the same and sends the token in an `Authorization` header.
+- The container (`packages/api/Dockerfile.agentcore`, linux/arm64, port 8080) sets `AGENTCORE_RUNTIME=1`. This turns on adapters in `packages/api/src/agentcore.ts`. They map the runtime's `/ws` upgrade to Engine.IO, hold the first frame until the WebSocket path is open, and keep frames under the runtime's 64 KB limit by splitting `audioOutput` and truncating other oversized payloads. The container also answers `/ping` for runtime health checks.
+- Third-party API keys are stored in AWS Secrets Manager.
+- The runtime uses platform version V2. Each session starts from a memory snapshot taken once the server is healthy, so the server:
+  - Loads the API keys and MCP tools after the restore, once per session. Changes to either apply to the next conversation without a redeploy.
+  - Uses a build warmup hook to load what sessions need before the snapshot.
+  - Uses the snapshot-safe OpenSSL, so random values and TLS keys differ between sessions.
+- Clients and the server report how long each new connection takes. The figures go to CloudWatch, and the `<AGENTCORE_API_NAME>-session-start` dashboard shows them.
+
+For the session model, the V2 snapshot work, the start-up metrics and measurements, see [Running Sonic Chat on AgentCore Runtime V2](docs/agentcore-runtime-v2.md).
+
+The stack reuses an existing Cognito user pool, for example the ECS stack's, and adds a public app client to it. Deploy it in a region where Amazon Nova 2.5 Sonic is available, in the same region as the user pool:
+
+```bash
+pnpm install && pnpm --filter @nova-s2s/web build
+cd packages/cdk
+AWS_REGION=us-east-1 DOMAIN_NAME=example.com AGENTCORE_API_NAME=sonic-ac \
+  COGNITO_USER_POOL_ID=us-east-1_XXXXXXXXX COGNITO_DOMAIN_PREFIX=<user-pool-domain-prefix> \
+  npx cdk deploy SonicAgentCoreStack
+# Copy the API keys from packages/api/.env into the stack's secret (values aren't printed):
+AWS_REGION=us-east-1 scripts/put-app-secret.sh
+```
+
+The app is served at `https://<AGENTCORE_API_NAME>.<DOMAIN_NAME>`. Set `MCP_ADMIN_GROUP` to a Cognito group name to limit MCP tool management to that group's members.
+
+Limits to be aware of on AgentCore Runtime:
+- A WebSocket connection lasts at most 60 minutes, and the client reconnects automatically.
+- Frames are limited to 64 KB.
+- Sessions stop after 3 minutes idle and after 8 hours at most.
 
 # NOTES on iOS
 

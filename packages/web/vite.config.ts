@@ -41,13 +41,15 @@ export default defineConfig({
           /^\/socket\.io/,
           /^\/recordings/,
           /^\/manifest\.json/,
+          /^\/api\//,
+          /^\/config\.json/,
         ],
         // Explicitly exclude paths from being cached
         navigationPreload: true,
         runtimeCaching: [
           {
             urlPattern: ({ url }) => {
-              const paths = ["/stats", "/health", "/socket.io", "/recordings"];
+              const paths = ["/stats", "/health", "/socket.io", "/recordings", "/api/", "/config.json"];
               return paths.some((path) => url.pathname.startsWith(path));
             },
             handler: "NetworkOnly",
